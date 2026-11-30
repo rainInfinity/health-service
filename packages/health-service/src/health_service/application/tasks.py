@@ -179,6 +179,23 @@ def submit_user_task(
             or task.algorithm_key != algorithm_key
         ):
             raise TaskConflict
+        expected_mode = {
+            "rppg.active.offline.hr.v1": "active",
+            "rppg.passive.offline.hr.v1": "passive",
+        }.get(task.algorithm_key)
+        if expected_mode is not None:
+            if (
+                measurement is None
+                or measurement.capture_method != "face"
+                or measurement.capture_mode != expected_mode
+            ):
+                raise TaskInputInvalid
+        elif measurement is not None and (
+            measurement.capture_method == "face"
+            or measurement.capture_mode != "active"
+            or measurement.duration_ms == 0
+        ):
+            raise TaskInputInvalid
         input_records = persistence.list_selected_task_input_records(task_id=task_id)
         files_by_name = {item.logical_name: item for item in input_records}
         if not set(algorithm.required_inputs).issubset(files_by_name):

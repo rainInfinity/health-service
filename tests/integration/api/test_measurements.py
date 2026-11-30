@@ -8,7 +8,14 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
 from health_service.infrastructure.auth.tokens import issue_token_pair
-from health_service.models import Channel, ChannelModelSelection, Model, ModelVersion, Task
+from health_service.models import (
+    Channel,
+    ChannelModelSelection,
+    Model,
+    ModelVersion,
+    Task,
+    TaskMetric,
+)
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -19,6 +26,8 @@ _BP = "ppg_acc.active.offline.bp.v1"
 _SPO2 = "ppg.active.offline.spo2.v1"
 _DIABETES = "ppg.active.offline.diabetes.v1"
 _SCENE = "ppg.active.offline.all.v2"
+_RPPG_ACTIVE = "rppg.active.offline.hr.v1"
+_RPPG_PASSIVE = "rppg.passive.offline.hr.v1"
 _STAMP = datetime(2026, 11, 21, 16, tzinfo=UTC)
 _QUALITY = {"score": 88.123456789, "threshold": 70, "privatePath": "/private/quality"}
 
@@ -33,7 +42,9 @@ def measurement_environment(settings):
     model = Model.objects.create(code=f"measurement-{uuid4().hex}", name="历史健康记录")
     versions = {
         key: ModelVersion.objects.create(model=model, version=str(index), algorithm_key=key, published_at=_STAMP)
-        for index, key in enumerate((_HR, _BR, _BP, _SPO2, _DIABETES, _SCENE), start=1)
+        for index, key in enumerate(
+            (_HR, _BR, _BP, _SPO2, _DIABETES, _SCENE, _RPPG_ACTIVE, _RPPG_PASSIVE), start=1,
+        )
     }
     client = Client(HTTP_AUTHORIZATION=f"Bearer {issue_token_pair(user, channel.label).access_token}")
     return SimpleNamespace(user=user, channel=channel, other_channel=other_channel, model=model, versions=versions, client=client)
@@ -196,3 +207,97 @@ def test_measurement_openapi_matches_public_fields_and_beijing_dates(measurement
     assert all(parameters[name]["required"] for name in ("metric", "from", "to"))
     assert "北京时间" in parameters["from"]["schema"]["description"]
     assert parameters["limit"]["schema"]["maximum"] == 100
+
+
+def _rppg_result(mode, **patch):
+    """生成面部权威载荷，注入质量用于验证公开层强制空值。"""
+    return {
+        "hr": 72.375123456789, "sessionId": "native-session", "source": mode,
+        "validWindowCount": 4, "algorithmVersion": "native-v2", "configVersion": "frozen-config",
+        "termination": "target_duration", "signalStatus": "valid_heart_rate",
+        "quality": _QUALITY, **patch,
+    }
+
+
+@pytest.mark.parametrize("mode", ["active", "passive"])
+def test_rppg_records_expose_face_source_zero_duration_and_real_algorithm(measurement_environment, mode):
+    """真实 API 返回两类面部枚举和零值，不制造质量或依赖可选投影。"""
+    env = measurement_environment
+    algorithm = f"rppg.{mode}.offline.hr.v1"
+    task = _success(
+        env, algorithm, _rppg_result(mode),
+        capture_method="face", capture_mode=mode, duration_ms=0,
+    )
+    response = _history(env.client)
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["total"] == len(data["items"]) == 1
+    record = data["items"][0]
+    assert record == {
+        "recordId": f"{task.pk}:heartRate", "taskId": task.pk, "metric": "heartRate",
+        "submittedAt": "2026-11-22 00:00:00", "captureMethod": "face",
+        "captureMode": mode, "durationMs": 0,
+        "readings": [{"code": "hr", "value": 72.375123456789, "unit": "beats_per_minute"}],
+        "quality": None, "riskLevel": None, "modelId": env.model.pk,
+        "versionId": env.versions[algorithm].pk, "version": env.versions[algorithm].version,
+        "algorithmKey": algorithm,
+    }
+    latest = env.client.get("/api/v1/android-cn/measurements/latest")
+    assert latest.status_code == 200
+    assert latest.json()["data"]["heartRate"] == record
+    assert not TaskMetric.objects.filter(task=task).exists()
+
+
+def test_mixed_face_history_counts_pages_latest_failures_and_backfill(measurement_environment):
+    """混合分页跨来源按提交时间及 ID 排序，无信号失败保旧值且补传按提交日。"""
+    env = measurement_environment
+    ppg = _success(
+        env, _HR, {"hr": 79, "quality": _QUALITY},
+        capture_method="fingertip", capture_mode="active", duration_ms=31000,
+    )
+    active = _success(
+        env, _RPPG_ACTIVE, _rppg_result("active"),
+        capture_method="face", capture_mode="active", duration_ms=12345,
+    )
+    passive_capture = {"capture_method": "face", "capture_mode": "passive", "duration_ms": 23456}
+    passive = _success(env, _RPPG_PASSIVE, _rppg_result("passive"), **passive_capture)
+    for patch in (
+        {"hr": "72"}, {"hr": True}, {"validWindowCount": 0},
+        {"validWindowCount": "4"}, {"source": "active"}, {"termination": "interrupted"},
+    ):
+        _success(env, _RPPG_PASSIVE, _rppg_result("passive", **patch), **passive_capture)
+    Task.objects.create(
+        user=env.user, channel=env.channel, model_version=env.versions[_RPPG_PASSIVE],
+        status="FAILED", submitted_at=_STAMP + timedelta(hours=1),
+        finished_at=_STAMP + timedelta(hours=1, minutes=1),
+        failure_code="INFERENCE.QUALITY_REJECTED", **passive_capture,
+    )
+    other = get_user_model().objects.create_user(username=f"face-other-{uuid4().hex}")
+    _success(env, _RPPG_PASSIVE, _rppg_result("passive"), user=other, **passive_capture)
+    _success(env, _RPPG_PASSIVE, _rppg_result("passive"), channel=env.other_channel, **passive_capture)
+    first = _history(env.client, limit=2)
+    assert first.status_code == 200
+    page = first.json()["data"]
+    assert page["total"] == 3
+    assert [record["taskId"] for record in page["items"]] == [passive.pk, active.pk]
+    assert [record["algorithmKey"] for record in page["items"]] == [_RPPG_PASSIVE, _RPPG_ACTIVE]
+    assert [record["durationMs"] for record in page["items"]] == [23456, 12345]
+    assert all(record["quality"] is None for record in page["items"])
+    second = _history(env.client, limit=2, offset=2).json()["data"]
+    assert second["total"] == 3
+    assert [record["taskId"] for record in second["items"]] == [ppg.pk]
+    assert second["items"][0]["quality"] == {"score": _QUALITY["score"], "threshold": 70}
+    latest = env.client.get("/api/v1/android-cn/measurements/latest").json()["data"]
+    assert latest["heartRate"]["taskId"] == passive.pk
+    assert set(latest) == set(_METRICS)
+    backfill = _success(
+        env, _RPPG_PASSIVE, _rppg_result("passive"),
+        stamp=_STAMP + timedelta(days=1), **passive_capture,
+    )
+    assert _history(env.client).json()["data"]["total"] == 3
+    next_day = _history(env.client, **{"from": "2026-11-23", "to": "2026-11-23"}).json()["data"]
+    assert next_day["total"] == 1
+    assert next_day["items"][0]["taskId"] == backfill.pk
+    assert next_day["items"][0]["submittedAt"] == "2026-11-23 00:00:00"
+    assert next_day["items"][0]["durationMs"] == 23456
+    assert env.client.get("/api/v1/android-cn/measurements/latest").json()["data"]["heartRate"]["taskId"] == backfill.pk

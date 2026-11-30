@@ -8,7 +8,7 @@ from health_inference import (
     QualityRejectionReason,
 )
 from ninja import Schema
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, StrictInt
 
 from health_service.schemas.internal.tasks import (
     TaskDetailData,
@@ -80,16 +80,17 @@ class TaskPageResponse(Schema):
 class TaskMeasurementResponse(Schema):
     """只公开冻结采集属性的三项白名单字段。"""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    capture_method: Literal["fingertip", "fingertip_chest"] = Field(
+    capture_method: Literal["fingertip", "fingertip_chest", "face"] = Field(
         alias="captureMethod", description="客户端自报采集方式"
     )
-    capture_mode: Literal["active"] = Field(
-        alias="captureMode", description="客户端自报主动采集来源"
+    capture_mode: Literal["active", "passive"] = Field(
+        alias="captureMode", description="采集来源；接触式仅 active，face 允许 active/passive"
     )
-    duration_ms: int = Field(
-        alias="durationMs", gt=0, le=2**63 - 1, description="实际采集时长，单位毫秒"
+    duration_ms: StrictInt = Field(
+        alias="durationMs", ge=0, le=2**63 - 1,
+        description="冻结的实际整毫秒，非配置目标；face 未开始正式测量为 0，接触式大于 0",
     )
 
 

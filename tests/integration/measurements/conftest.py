@@ -87,3 +87,18 @@ def scene_payload():
             },
         }
     return build
+
+
+@pytest.fixture
+def rppg_payload():
+    """提供两种面部来源共用的权威心率结果，不虚构质量。"""
+    def build(mode="active", **patch):
+        """保留未经显示舍入的均值和来源绑定字段。"""
+        return {
+            "hr": 72.375123456789, "sessionId": "native-session",
+            "source": mode, "validWindowCount": 4,
+            "algorithmVersion": "native-v2", "configVersion": "frozen-config",
+            "termination": "target_duration", "signalStatus": "valid_heart_rate",
+            **patch,
+        }
+    return build

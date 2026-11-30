@@ -9,7 +9,8 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from health_service.domain.measurements import MEASUREMENT_DEFINITIONS, METRICS
 from health_service.infrastructure.persistence.measurements import (
-    latest_user_measurement, list_user_measurements,
+    latest_user_measurement,
+    list_user_measurements,
 )
 from health_service.models import Channel, MetricDefinition, ModelVersion, Task, TaskMetric
 
@@ -43,7 +44,7 @@ def test_all_supported_sources_keep_original_values_and_frozen_version(
         user_id=task.user_id, channel_label=task.channel.label, metric=metric,
     )
     assert record.record_id == f"{task.pk}:{metric}"
-    assert record.algorithm_key == definition.algorithm_key
+    assert record.algorithm_key == source.algorithm_key
     assert record.version_id == task.model_version_id
     assert record.version == task.model_version.version
     assert record.model_id == task.model_version.model_id
@@ -242,3 +243,118 @@ def test_empty_results_and_out_of_range_offset_keep_correct_count(measurement_ta
         assert list_user_measurements(**args, metric=metric) == (0, ())
     measurement_tasks(payload={"hr": 79})
     assert list_user_measurements(**args, metric="heartRate", offset=99) == (1, ())
+
+
+def test_mixed_heart_rate_history_filters_before_pagination_and_preserves_sources(
+    measurement_tasks, scene_payload, rppg_payload,
+):
+    """接触式、场景和两类面部共用分页，坏记录不造成空洞或虚高计数。"""
+    start = measurement_tasks.submitted_at
+    ppg = measurement_tasks(
+        payload={"hr": 79.12345678901234, "quality": {"score": 88.5, "threshold": 70}},
+        capture_method="fingertip", capture_mode="active", duration_ms=31001,
+    )
+    scene = measurement_tasks(
+        "ppg.active.offline.all.v2", scene_payload(), submitted_at=start + timedelta(seconds=1),
+    )
+    face = []
+    for index, mode in enumerate(("active", "passive"), start=2):
+        stamp = start + timedelta(seconds=index)
+        algorithm = f"rppg.{mode}.offline.hr.v1"
+        capture = {"capture_method": "face", "capture_mode": mode, "duration_ms": index * 1000}
+        face.append(measurement_tasks(algorithm, rppg_payload(mode), submitted_at=stamp, **capture))
+        measurement_tasks(
+            algorithm, rppg_payload(mode, validWindowCount=0), submitted_at=stamp, **capture,
+        )
+        measurement_tasks(
+            algorithm, rppg_payload(mode, hr=True), submitted_at=stamp, **capture,
+        )
+    expected = [face[1], face[0], scene, ppg]
+    arguments = {
+        "user_id": ppg.user_id, "channel_label": ppg.channel.label, "metric": "heartRate",
+    }
+    found = []
+    for offset, size in ((0, 2), (2, 2), (4, 0)):
+        total, records = list_user_measurements(**arguments, offset=offset, limit=2)
+        assert total == 4
+        assert len(records) == size
+        found.extend(records)
+    assert [record.task_id for record in found] == [task.pk for task in expected]
+    assert [record.algorithm_key for record in found] == [
+        "rppg.passive.offline.hr.v1", "rppg.active.offline.hr.v1",
+        "ppg.active.offline.hr.v1", "ppg.active.offline.hr.v1",
+    ]
+    for record, task in zip(found, expected, strict=True):
+        assert record.version_id == task.model_version_id
+        assert record.version == task.model_version.version
+        assert record.model_id == task.model_version.model_id
+        assert record.duration_ms == task.duration_ms
+    assert [(record.capture_method, record.capture_mode) for record in found] == [
+        ("face", "passive"), ("face", "active"), (None, None), ("fingertip", "active"),
+    ]
+    assert found[0].quality is found[1].quality is None
+    assert found[-1].quality.score == 88.5
+    assert latest_user_measurement(**arguments) == found[0]
+    assert not TaskMetric.objects.filter(task__in=expected).exists()
+
+
+@pytest.mark.parametrize("latest_source", ["ppg", "active", "passive"])
+def test_latest_ties_across_sources_and_failed_rppg_keeps_prior_value(
+    measurement_tasks, rppg_payload, latest_source,
+):
+    """跨来源的同提交时刻只按任务 ID；较晚无信号及处理中不覆盖旧值。"""
+    order = [source for source in ("ppg", "active", "passive") if source != latest_source]
+    order.append(latest_source)
+    tasks = []
+    for source in order:
+        if source == "ppg":
+            tasks.append(measurement_tasks(payload={"hr": 79}))
+        else:
+            tasks.append(measurement_tasks(
+                f"rppg.{source}.offline.hr.v1", rppg_payload(source),
+                capture_method="face", capture_mode=source, duration_ms=0,
+            ))
+    for mode, status in (("active", "FAILED"), ("passive", "SUBMITTED"), ("passive", "RUNNING")):
+        task = measurement_tasks(
+            f"rppg.{mode}.offline.hr.v1", status=status,
+            submitted_at=measurement_tasks.submitted_at + timedelta(days=1),
+            capture_method="face", capture_mode=mode, duration_ms=0,
+        )
+        if status == "FAILED":
+            Task.objects.filter(pk=task.pk).update(failure_code="INFERENCE.QUALITY_REJECTED")
+    arguments = {
+        "user_id": tasks[0].user_id, "channel_label": tasks[0].channel.label, "metric": "heartRate",
+    }
+    latest = latest_user_measurement(**arguments)
+    assert latest.task_id == tasks[-1].pk
+    total, records = list_user_measurements(**arguments)
+    assert total == 3
+    assert [record.task_id for record in records] == [task.pk for task in reversed(tasks)]
+
+
+def test_passive_backfill_uses_submission_date_and_keeps_account_channel_isolation(
+    measurement_tasks, rppg_payload,
+):
+    """补传按 submittedAt 归档，不借原生会话时间越界，也不读取其他归属。"""
+    start = measurement_tasks.submitted_at
+    submitted = start + timedelta(days=2)
+    capture = {"capture_method": "face", "capture_mode": "passive", "duration_ms": 23456}
+    algorithm = "rppg.passive.offline.hr.v1"
+    payload = rppg_payload("passive")
+    old = measurement_tasks(payload={"hr": 79})
+    backfill = measurement_tasks(algorithm, payload, submitted_at=submitted, **capture)
+    other_user = get_user_model().objects.create_user(username="face-other-owner")
+    other_channel = Channel.objects.create(label="face-other-channel")
+    measurement_tasks(algorithm, payload, submitted_at=submitted, owner=other_user, **capture)
+    measurement_tasks(algorithm, payload, submitted_at=submitted, source_channel=other_channel, **capture)
+    arguments = {
+        "user_id": old.user_id, "channel_label": old.channel.label, "metric": "heartRate",
+    }
+    assert latest_user_measurement(**arguments).task_id == backfill.pk
+    total, records = list_user_measurements(**arguments, from_time=start, to_time=start + timedelta(days=1))
+    assert total == 1
+    assert records[0].task_id == old.pk
+    total, records = list_user_measurements(**arguments, from_time=submitted, to_time=submitted + timedelta(days=1))
+    assert total == 1
+    assert records[0].task_id == backfill.pk
+    assert records[0].duration_ms == 23456

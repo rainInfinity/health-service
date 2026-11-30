@@ -5,17 +5,31 @@ from decimal import Decimal
 from sys import float_info
 
 from django.db.models import (
-    Case, CharField, DecimalField, F, Func, JSONField, Q, QuerySet, Value, When,
+    Case,
+    CharField,
+    DecimalField,
+    F,
+    Func,
+    JSONField,
+    Q,
+    QuerySet,
+    Value,
+    When,
 )
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
-from django.db.models.lookups import Exact
+from django.db.models.lookups import Exact, GreaterThan, Regex
 
 from health_service.domain.measurements import (
-    MEASUREMENT_DEFINITIONS, MeasurementDefinition, MeasurementSource, Metric,
+    MEASUREMENT_DEFINITIONS,
+    MeasurementDefinition,
+    MeasurementSource,
+    Metric,
 )
 from health_service.models import Task
 from health_service.schemas.internal.measurements import (
-    MeasurementQualityData, MeasurementReadingData, MeasurementRecordData,
+    MeasurementQualityData,
+    MeasurementReadingData,
+    MeasurementRecordData,
 )
 
 _MAX_FINITE = Decimal(str(float_info.max))
@@ -88,16 +102,28 @@ def _guarded_number(key: str, root: str = "_m_payload"):
     )
 
 
-def _source_condition(source: MeasurementSource, definition: MeasurementDefinition) -> Q:
-    """同时限制任务算法、场景汇总结局和实际成功成员身份。"""
+def _source_condition(source: MeasurementSource) -> Q:
+    """限制任务身份、场景成员，或 RPPG 的成功结论及冻结采集属性。"""
     condition = Q(model_version__algorithm_key=source.task_algorithm_key)
     if source.member is not None:
         member_path = f"result_payload__results__{source.member}"
         condition &= Q(result_payload__outcome__in=("ALL_SUCCEEDED", "PARTIALLY_SUCCEEDED"))
         condition &= Q(**{
             f"{member_path}__status": "SUCCEEDED",
-            f"{member_path}__algorithmKey": definition.algorithm_key,
+            f"{member_path}__algorithmKey": source.algorithm_key,
         })
+    if source.rppg_source is not None:
+        condition &= Q(
+            result_payload__source=source.rppg_source,
+            result_payload__termination__in=("target_duration", "observation_timeout"),
+            result_payload__signalStatus="valid_heart_rate",
+            capture_method="face", capture_mode=source.rppg_source, duration_ms__gte=0,
+        )
+        condition &= Q(_json_type(KeyTransform("validWindowCount", F("result_payload")), "number"))
+        condition &= Q(Regex(
+            KeyTextTransform("validWindowCount", F("result_payload")), r"^[1-9][0-9]*$",
+        ))
+        condition &= Q(GreaterThan(_guarded_number("hr", root="result_payload"), Value(0)))
     return condition
 
 
@@ -106,7 +132,7 @@ def _valid_records(
     from_time: datetime | None = None, to_time: datetime | None = None,
 ) -> QuerySet:
     """让成对读数、风险必要字段与来源身份在 count 和分页之前全部生效。"""
-    source_conditions = [_source_condition(source, definition) for source in definition.sources]
+    source_conditions = [_source_condition(source) for source in definition.sources]
     source_filter = source_conditions[0]
     for condition in source_conditions[1:]:
         source_filter |= condition
@@ -152,7 +178,11 @@ def _record_scalars(records: QuerySet, definition: MeasurementDefinition) -> Que
         _m_quality_threshold=KeyTextTransform("threshold", F("_m_quality")),
     )
     quality_valid = (
-        Q(_m_quality_score__gte=definition.quality_threshold, _m_quality_score__lte=_MAX_FINITE)
+        Q(model_version__algorithm_key__in=tuple(
+            source.task_algorithm_key for source in definition.sources
+            if source.rppg_source is None
+        ))
+        & Q(_m_quality_score__gte=definition.quality_threshold, _m_quality_score__lte=_MAX_FINITE)
         & Q(_m_quality_threshold=str(definition.quality_threshold))
         & Q(_json_type(KeyTransform("threshold", F("_m_quality")), "number"))
     )
@@ -160,6 +190,13 @@ def _record_scalars(records: QuerySet, definition: MeasurementDefinition) -> Que
         f"_m_value_{reading.key}": KeyTransform(reading.key, F("_m_payload"))
         for reading in definition.readings
     }
+    selections["_m_algorithm_key"] = Case(
+        *(
+            When(_source_condition(source), then=Value(source.algorithm_key))
+            for source in definition.sources
+        ),
+        default=Value(None), output_field=CharField(),
+    )
     for key in ("score", "threshold"):
         selections[f"_m_public_{key}"] = Case(
             When(quality_valid, then=KeyTransform(key, F("_m_quality"))),
@@ -190,5 +227,5 @@ def _record_data(row: dict, definition: MeasurementDefinition) -> MeasurementRec
         ),
         quality=quality, risk_level=row.get("_m_public_risk"),
         model_id=row["model_version__model_id"], version_id=row["model_version_id"],
-        version=row["model_version__version"], algorithm_key=definition.algorithm_key,
+        version=row["model_version__version"], algorithm_key=row["_m_algorithm_key"],
     )

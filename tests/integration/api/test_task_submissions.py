@@ -26,6 +26,10 @@ from health_service.application.tasks import create_task_draft, submit_user_task
 from health_service.infrastructure.persistence import tasks as task_persistence
 from health_service.models import Channel, Task, TaskMetric
 from health_service.schemas.internal.tasks import TaskMeasurementData
+from health_service.schemas.requests.tasks import SubmitMeasurementRequest
+from health_service.schemas.responses.measurements import MeasurementRecordResponse
+from health_service.schemas.responses.tasks import TaskMeasurementResponse
+from pydantic import ValidationError
 
 from tests.integration.algorithm_fixtures import TEST_ALGORITHM_KEY
 
@@ -48,8 +52,10 @@ async def _create_uploaded_task(
     client: AsyncClient,
     headers: dict[str, str],
     model_id: int,
+    *,
+    rppg: bool = False,
 ) -> int:
-    """创建任务草稿并上传有效 PPG 输入。"""
+    """创建草稿并上传对应算法全部必需文件，提交阶段不解析内容。"""
     created = await client.post(
         "/api/v1/ios-cn/tasks",
         data=json.dumps({"modelId": model_id}),
@@ -57,20 +63,24 @@ async def _create_uploaded_task(
         headers=headers,
     )
     task_id = created.json()["data"]["taskId"]
-    uploaded = await client.post(
-        f"/api/v1/ios-cn/tasks/{task_id}/files",
-        data={
-            "logicalName": "ppg",
-            "file": SimpleUploadedFile(
-                "ppg.csv",
-                b"timestampFrame,avgR\n1,2\n",
-                content_type="text/csv",
-            ),
-        },
-        headers=headers,
+    inputs = (
+        {"session": ("json", b"{}", "application/json"),
+         "pulse": ("csv", b"pending\n", "text/csv"),
+         "hr": ("csv", b"pending\n", "text/csv"),
+         "beat": ("csv", b"pending\n", "text/csv")}
+        if rppg else {"ppg": ("csv", b"timestampFrame,avgR\n1,2\n", "text/csv")}
     )
-    assert created.status_code == 201
-    assert uploaded.status_code == 201
+    assert created.status_code == 201, created.content
+    for name, (extension, content, mime) in inputs.items():
+        uploaded = await client.post(
+            f"/api/v1/ios-cn/tasks/{task_id}/files",
+            data={
+                "logicalName": name,
+                "file": SimpleUploadedFile(f"{name}.{extension}", content, content_type=mime),
+            },
+            headers=headers,
+        )
+        assert uploaded.status_code == 201, uploaded.content
     return task_id
 
 
@@ -497,7 +507,7 @@ def test_success_detail_returns_authoritative_result_without_snapshot_or_metric_
 
 
 @pytest.fixture
-def measurement_submission_context(tmp_path, monkeypatch):
+def measurement_submission_context(tmp_path, monkeypatch, request):
     """为采集提交测试建立真实用户、渠道配置及隔离文件目录。"""
     username = "measurement-submit-owner"
     password = "Prairie-cloud-527!strong"
@@ -506,7 +516,7 @@ def measurement_submission_context(tmp_path, monkeypatch):
     draft = create_model_version(
         model_id=model.model_id,
         version="1.0",
-        algorithm_key=TEST_ALGORITHM_KEY,
+        algorithm_key=getattr(request, "param", TEST_ALGORITHM_KEY),
         params=None,
     )
     version = publish_model_version(version_id=draft.version_id)
@@ -516,7 +526,7 @@ def measurement_submission_context(tmp_path, monkeypatch):
 
     def skip_message_publication(task_id):
         """提交测试不访问消息服务；后台持久化另外显式验证。"""
-        return None
+        return
 
     monkeypatch.setattr(
         "health_service.application.tasks.dispatch_task", skip_message_publication
@@ -544,11 +554,15 @@ def test_measurement_rejects_all_invalid_input_without_freezing(
     invalid += [{"captureMethod": "fingertip"}, {"captureMode": "active"}, {"durationMs": 1}]
     invalid += [
         {**valid, "captureMethod": value}
-        for value in ("face", "unknown", "", None, True, 1)
+        for value in ("unknown", "", None, True, 1)
     ]
     invalid += [
         {**valid, "captureMode": value}
         for value in ("passive", "", None, True, 1)
+    ]
+    invalid += [
+        {**valid, "captureMethod": "face", "captureMode": mode}
+        for mode in ("active", "passive")
     ]
     invalid += [
         {**valid, "durationMs": value}
@@ -652,18 +666,25 @@ def test_measurement_compatibility_and_int64_bounds(measurement_submission_conte
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "measurement_submission_context",
+    [TEST_ALGORITHM_KEY, "rppg.active.offline.hr.v1", "rppg.passive.offline.hr.v1"],
+    indirect=True,
+)
 def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
     measurement_submission_context,
 ):
     """不同数据库连接同时提交时只接受一份完整属性和独立元数据。"""
-    user, password, model, _ = measurement_submission_context
+    user, password, model, version = measurement_submission_context
+    rppg = version.algorithm_key.startswith("rppg.")
+    mode = "passive" if version.algorithm_key == "rppg.passive.offline.hr.v1" else "active"
 
     async def prepare_task():
         """通过真实上传接口准备并释放异步线程的数据库连接。"""
         client = AsyncClient()
         login = await _login(client, user.username, password)
         headers = {"Authorization": f"Bearer {login.json()['data']['accessToken']}"}
-        task_id = await _create_uploaded_task(client, headers, model.model_id)
+        task_id = await _create_uploaded_task(client, headers, model.model_id, rppg=rppg)
         await _close_worker_database_connection()
         return task_id
 
@@ -680,8 +701,10 @@ def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
                 channel="ios-cn",
                 client_metadata={"candidate": duration},
                 measurement=TaskMeasurementData(
-                    capture_method="fingertip" if duration == 1 else "fingertip_chest",
-                    capture_mode="active",
+                    capture_method="face" if rppg else (
+                        "fingertip" if duration == 1 else "fingertip_chest"
+                    ),
+                    capture_mode=mode,
                     duration_ms=duration,
                 ),
             )
@@ -692,7 +715,7 @@ def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
             connections.close_all()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(submit_candidate, (1, 2)))
+        results = list(pool.map(submit_candidate, (0, 2) if rppg else (1, 2)))
     winners = [result for result in results if result is not None]
     assert len(winners) == 1
     duration, submitted_at = winners[0]
@@ -700,7 +723,8 @@ def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
     assert record.submitted_at == submitted_at
     assert record.client_metadata == {"candidate": duration}
     assert (record.capture_method, record.capture_mode, record.duration_ms) == (
-        "fingertip" if duration == 1 else "fingertip_chest", "active", duration
+        "face" if rppg else ("fingertip" if duration == 1 else "fingertip_chest"),
+        mode, duration,
     )
     with pytest.raises(TaskConflict):
         submit_user_task(
@@ -708,7 +732,7 @@ def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
             user_id=user.pk,
             channel="ios-cn",
             measurement=TaskMeasurementData(
-                capture_method="fingertip", capture_mode="active", duration_ms=999
+                capture_method="face" if rppg else "fingertip", capture_mode=mode, duration_ms=999
             ),
         )
     record.refresh_from_db()
@@ -718,13 +742,21 @@ def test_concurrent_measurement_submission_freezes_one_whole_snapshot(
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("outcome", ["success", "failure", "exhausted"])
+@pytest.mark.parametrize(
+    "measurement_submission_context",
+    [TEST_ALGORITHM_KEY, "rppg.active.offline.hr.v1", "rppg.passive.offline.hr.v1"],
+    indirect=True,
+)
 def test_background_updates_preserve_measurement_and_first_submission(
     measurement_submission_context, outcome
 ):
     """派发、领取、续约、失租恢复和两类终态不覆盖冻结采集属性。"""
-    user, password, model, _ = measurement_submission_context
+    user, password, model, version = measurement_submission_context
+    rppg = version.algorithm_key.startswith("rppg.")
+    mode = "passive" if version.algorithm_key == "rppg.passive.offline.hr.v1" else "active"
     measurement = {
-        "captureMethod": "fingertip_chest", "captureMode": "active", "durationMs": 31251
+        "captureMethod": "face" if rppg else "fingertip_chest",
+        "captureMode": mode, "durationMs": 0 if rppg else 31251,
     }
 
     async def prepare_task():
@@ -732,7 +764,7 @@ def test_background_updates_preserve_measurement_and_first_submission(
         client = AsyncClient()
         login = await _login(client, user.username, password)
         headers = {"Authorization": f"Bearer {login.json()['data']['accessToken']}"}
-        task_id = await _create_uploaded_task(client, headers, model.model_id)
+        task_id = await _create_uploaded_task(client, headers, model.model_id, rppg=rppg)
         response = await client.post(
             f"/api/v1/ios-cn/tasks/{task_id}/submit",
             data=json.dumps({"measurement": measurement, "clientMetadata": {"kept": True}}),
@@ -755,7 +787,7 @@ def test_background_updates_preserve_measurement_and_first_submission(
         assert record.profile_snapshot == profile_snapshot
         assert record.client_metadata == {"kept": True}
         assert (record.capture_method, record.capture_mode, record.duration_ms) == (
-            "fingertip_chest", "active", 31251
+            measurement["captureMethod"], measurement["captureMode"], measurement["durationMs"]
         )
 
     assert task_persistence.mark_task_dispatched(task_id=task_id)
@@ -855,3 +887,180 @@ def test_measurement_task_detail_and_submission_keep_account_channel_isolation(
     assert Task.objects.get(pk=task_id).duration_ms == 123
     foreign_channel_task.refresh_from_db()
     assert foreign_channel_task.duration_ms == 98765
+
+
+@pytest.mark.parametrize("schema", [SubmitMeasurementRequest, TaskMeasurementData, TaskMeasurementResponse])
+@pytest.mark.parametrize("mode", ["active", "passive"])
+@pytest.mark.parametrize("duration", [0, 1, 2**63 - 1])
+def test_face_measurement_types_accept_exact_int64_values(schema, mode, duration):
+    """请求、内部对象和任务响应均原样保留面部合法整毫秒。"""
+    values = (
+        {"capture_method": "face", "capture_mode": mode, "duration_ms": duration}
+        if schema is TaskMeasurementData
+        else {"captureMethod": "face", "captureMode": mode, "durationMs": duration}
+    )
+    measurement = schema.model_validate(values)
+    assert measurement.duration_ms == duration
+    assert type(measurement.duration_ms) is int
+    assert measurement.capture_method == "face"
+    assert measurement.capture_mode == mode
+
+
+@pytest.mark.parametrize("schema", [SubmitMeasurementRequest, TaskMeasurementData, TaskMeasurementResponse])
+@pytest.mark.parametrize("mode", ["active", "passive"])
+@pytest.mark.parametrize(
+    "duration", [None, True, False, "0", "1", 0.0, 1.0, 1.5, -1, -(2**63), 2**63]
+)
+def test_face_measurement_types_reject_coercion_and_overflow(schema, mode, duration):
+    """零只允许真实整数，不接受布尔、文本、小数、负值或存储溢出。"""
+    values = (
+        {"capture_method": "face", "capture_mode": mode, "duration_ms": duration}
+        if schema is TaskMeasurementData
+        else {"captureMethod": "face", "captureMode": mode, "durationMs": duration}
+    )
+    with pytest.raises(ValidationError):
+        schema.model_validate(values)
+
+
+@pytest.mark.parametrize("schema", [SubmitMeasurementRequest, TaskMeasurementData, TaskMeasurementResponse])
+@pytest.mark.parametrize("mutation", ["method", "mode", "duration", "extra"])
+def test_face_measurement_types_require_complete_whitelisted_fields(schema, mutation):
+    """所有嵌套采集类型都拒绝缺字段和额外字段。"""
+    keys = (
+        ("capture_method", "capture_mode", "duration_ms")
+        if schema is TaskMeasurementData
+        else ("captureMethod", "captureMode", "durationMs")
+    )
+    values = dict(zip(keys, ("face", "passive", 0), strict=True))
+    if mutation == "extra":
+        values["submittedAt"] = "2026-11-01T00:00:00Z"
+    else:
+        del values[keys[("method", "mode", "duration").index(mutation)]]
+    with pytest.raises(ValidationError):
+        schema.model_validate(values)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "measurement_submission_context",
+    ["rppg.active.offline.hr.v1", "rppg.passive.offline.hr.v1"],
+    indirect=True,
+)
+@pytest.mark.parametrize("duration", [0, 2**63 - 1])
+def test_rppg_submit_requires_matching_face_and_serializes_boundary_failure_detail(
+    measurement_submission_context, duration,
+):
+    """真实路由拒绝缺失和错来源；合法零值和上界均可冻结并读取失败详情。"""
+    user, password, model, version = measurement_submission_context
+    mode = "active" if version.algorithm_key == "rppg.active.offline.hr.v1" else "passive"
+    measurement = {"captureMethod": "face", "captureMode": mode, "durationMs": duration}
+    invalid = [None, {}, {"measurement": None}, {"clientMetadata": {"only": True}}]
+    invalid += [
+        {"measurement": {"captureMethod": "fingertip", "captureMode": "active", "durationMs": 1}},
+        {"measurement": {**measurement, "captureMode": "passive" if mode == "active" else "active"}},
+    ]
+    invalid += [
+        {"measurement": {**measurement, "durationMs": value}}
+        for value in (None, True, False, "0", 0.0, 1.5, -1, 2**63)
+    ]
+    invalid += [
+        {"measurement": {key: value for key, value in measurement.items() if key != missing}}
+        for missing in measurement
+    ]
+    invalid += [{"measurement": {**measurement, "submittedAt": "override"}}]
+
+    async def submit():
+        """在同一草稿验证拒绝原子性，然后提交合法零值并读取详情。"""
+        client = AsyncClient()
+        login = await _login(client, user.username, password)
+        headers = {"Authorization": f"Bearer {login.json()['data']['accessToken']}"}
+        task_id = await _create_uploaded_task(client, headers, model.model_id, rppg=True)
+        for body in invalid:
+            response = await client.post(
+                f"/api/v1/ios-cn/tasks/{task_id}/submit",
+                data=b"" if body is None else json.dumps(body),
+                content_type="application/json", headers=headers,
+            )
+            assert response.status_code == 422, (body, response.content)
+            assert response.json()["code"] == "INVALID_INPUT"
+            record = await sync_to_async(Task.objects.get)(pk=task_id)
+            assert record.status == "DRAFT"
+            assert record.profile_snapshot is None
+            assert record.client_metadata is None
+            assert record.submitted_at is None
+            assert (record.capture_method, record.capture_mode, record.duration_ms) == (None, None, None)
+        response = await client.post(
+            f"/api/v1/ios-cn/tasks/{task_id}/submit",
+            data=json.dumps({"measurement": measurement, "clientMetadata": {"kept": True}}),
+            content_type="application/json", headers=headers,
+        )
+        assert response.status_code == 200, response.content
+        detail = await client.get(f"/api/v1/ios-cn/tasks/{task_id}", headers=headers)
+        assert detail.status_code == 200, detail.content
+        assert detail.json()["data"]["measurement"] == measurement
+        await _close_worker_database_connection()
+        return task_id, detail.json()["data"]["submittedAt"]
+
+    task_id, submitted_at = asyncio.run(submit())
+    token = task_persistence.claim_task_for_execution(
+        task_id=task_id, lease_seconds=60, max_attempts=2
+    )
+    assert token is not None
+    assert task_persistence.record_task_execution_failure(
+        task_id=task_id, execution_token=token,
+        failure_code="INFERENCE.QUALITY_REJECTED",
+        failure_message="没有有效信号",
+        failure_detail={"quality": {"reason": "NO_VALID_SIGNAL", "details": None}},
+    )
+
+    async def read_failed_detail():
+        """合法无信号失败仍可通过公开 DTO 序列化零值与可空质量明细。"""
+        client = AsyncClient()
+        login = await _login(client, user.username, password)
+        headers = {"Authorization": f"Bearer {login.json()['data']['accessToken']}"}
+        detail = await client.get(f"/api/v1/ios-cn/tasks/{task_id}", headers=headers)
+        assert detail.status_code == 200, detail.content
+        data = detail.json()["data"]
+        assert data["measurement"] == measurement
+        assert data["submittedAt"] == submitted_at
+        assert data["result"] is None
+        assert data["qualityFailure"] == {"reason": "NO_VALID_SIGNAL", "details": None}
+        assert not {"clientMetadata", "profileSnapshot"}.intersection(data)
+        await _close_worker_database_connection()
+
+    asyncio.run(read_failed_detail())
+
+
+@pytest.mark.parametrize(
+    ("method", "mode", "duration"),
+    [(None, None, None), ("fingertip", "active", 1), ("fingertip_chest", "active", 2**63 - 1),
+     ("face", "active", 0), ("face", "passive", 0), ("face", "passive", 2**63 - 1)],
+)
+def test_health_response_serializes_complete_measurement_attributes(method, mode, duration):
+    """健康响应接受历史全空、接触式及面部两种来源和整数边界。"""
+    response = MeasurementRecordResponse(
+        recordId="1:heartRate", taskId=1, metric="heartRate", submittedAt=timezone.now(),
+        captureMethod=method, captureMode=mode, durationMs=duration,
+        readings=(), quality=None, riskLevel=None, modelId=1, versionId=1,
+        version="1.0", algorithmKey="rppg.passive.offline.hr.v1",
+    )
+    payload = response.model_dump(mode="json", by_alias=True)
+    assert (payload["captureMethod"], payload["captureMode"], payload["durationMs"]) == (
+        method, mode, duration
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "mode", "duration"),
+    [("face", "active", True), ("face", "active", "0"), ("face", "active", 0.0),
+     ("face", "active", -1), ("face", "active", 2**63)],
+)
+def test_health_response_rejects_illegal_measurement_attributes(method, mode, duration):
+    """响应字段声明拒绝类型强转、负值及超出存储范围的时长。"""
+    with pytest.raises(ValidationError):
+        MeasurementRecordResponse(
+            recordId="1:heartRate", taskId=1, metric="heartRate", submittedAt=timezone.now(),
+            captureMethod=method, captureMode=mode, durationMs=duration,
+            readings=(), quality=None, riskLevel=None, modelId=1, versionId=1,
+            version="1.0", algorithmKey="rppg.passive.offline.hr.v1",
+        )

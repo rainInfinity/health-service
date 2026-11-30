@@ -11,6 +11,7 @@ from health_service.models import Channel, Model, ModelVersion, Task
 
 BEFORE_MEASUREMENT = ("health_service", "0010_task_client_metadata")
 WITH_MEASUREMENT = ("health_service", "0011_task_measurement")
+WITH_FACE_MEASUREMENT = ("health_service", "0012_task_face_measurement")
 
 
 @pytest.fixture
@@ -30,13 +31,17 @@ def measurement_task_relationships():
     ("method", "mode", "duration"),
     [
         values
-        for values in product((None, "fingertip"), (None, "active"), (None, 1))
+        for values in product((None, "fingertip", "face"), (None, "active", "passive"), (None, 0, 1))
         if any(value is None for value in values) and any(value is not None for value in values)
     ]
     + [
         ("unknown", "active", 1),
-        ("face", "active", 1),
+        ("face", "unknown", 1),
+        ("face", "active", -1),
+        ("face", "passive", -1),
         ("fingertip", "passive", 1),
+        ("fingertip_chest", "passive", 1),
+        ("fingertip_chest", "active", 0),
         ("", "active", 1),
         ("fingertip", "", 1),
         ("fingertip", "active", 0),
@@ -78,13 +83,37 @@ def test_measurement_database_accepts_complete_positive_int64_attributes(
 
 
 @pytest.mark.django_db
-def test_draft_requires_unknown_measurement(measurement_task_relationships):
+@pytest.mark.parametrize("mode", ["active", "passive"])
+@pytest.mark.parametrize("duration", [0, 1, 2**63 - 1])
+def test_measurement_database_accepts_face_int64_attributes(
+    measurement_task_relationships, mode, duration
+):
+    """面部两种来源接受零值及有符号整数上限，原值不变。"""
+    task = Task.objects.create(
+        **measurement_task_relationships,
+        status="SUBMITTED",
+        capture_method="face",
+        capture_mode=mode,
+        duration_ms=duration,
+    )
+    task.refresh_from_db()
+    assert (task.capture_method, task.capture_mode, task.duration_ms) == (
+        "face", mode, duration
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("method", "mode", "duration"),
+    [("fingertip", "active", 1), ("face", "active", 0), ("face", "passive", 0)],
+)
+def test_draft_requires_unknown_measurement(measurement_task_relationships, method, mode, duration):
     """草稿允许三项全空但不能提前冻结完整属性。"""
     draft = Task.objects.create(**measurement_task_relationships)
     assert (draft.capture_method, draft.capture_mode, draft.duration_ms) == (None, None, None)
     with pytest.raises(IntegrityError), transaction.atomic():
         Task.objects.filter(pk=draft.pk).update(
-            capture_method="fingertip", capture_mode="active", duration_ms=1
+            capture_method=method, capture_mode=mode, duration_ms=duration
         )
 
 
@@ -176,5 +205,43 @@ def test_measurement_migration_preserves_history_results_and_optional_projection
         ]
         assert constraints["health_task_measurement_valid"]["check"]
         assert constraints["health_task_draft_measurement_null"]["check"]
+
+        historical_task = new_apps.get_model("health_service", "Task")
+        first_task = historical_task.objects.order_by("pk").first()
+        historical_task.objects.filter(pk=first_task.pk).update(
+            capture_method="fingertip_chest", capture_mode="active", duration_ms=2**63 - 1
+        )
+        historical_task.objects.create(
+            user_id=user.pk, channel_id=channel.pk, model_version_id=version.pk, **audit
+        )
+        for mode in ("active", "passive"):
+            with pytest.raises(IntegrityError), transaction.atomic():
+                historical_task.objects.create(
+                    user_id=user.pk, channel_id=channel.pk, model_version_id=version.pk,
+                    status="SUBMITTED", capture_method="face", capture_mode=mode,
+                    duration_ms=0, **audit,
+                )
+        before_face_tasks = list(historical_task.objects.order_by("pk").values())
+        executor = MigrationExecutor(connection)
+        executor.migrate([WITH_FACE_MEASUREMENT])
+        face_apps = executor.loader.project_state([WITH_FACE_MEASUREMENT]).apps
+        face_tasks = face_apps.get_model("health_service", "Task")
+        assert list(face_tasks.objects.order_by("pk").values()) == before_face_tasks
+        assert list(face_apps.get_model("health_service", "TaskMetric").objects.order_by("pk").values()) == old_projections
+        assert list(face_apps.get_model("health_service", "TaskInputFile").objects.order_by("pk").values()) == old_inputs
+        assert list(face_apps.get_model("health_service", "ModelVersion").objects.values()) == old_versions
+        assert list(face_apps.get_model("health_service", "ModelVersionMetric").objects.values()) == old_selections
+        for mode in ("active", "passive"):
+            face = face_tasks.objects.create(
+                user_id=user.pk, channel_id=channel.pk, model_version_id=version.pk,
+                status="SUBMITTED", capture_method="face", capture_mode=mode,
+                duration_ms=0, **audit,
+            )
+            assert face.duration_ms == 0
+        with pytest.raises(IntegrityError), transaction.atomic():
+            face_tasks.objects.create(
+                user_id=user.pk, channel_id=channel.pk, model_version_id=version.pk,
+                capture_method="face", capture_mode="passive", duration_ms=0, **audit,
+            )
     finally:
         MigrationExecutor(connection).migrate(latest)

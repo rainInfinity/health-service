@@ -3,7 +3,7 @@
 from typing import Literal
 
 from ninja import Schema
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, StrictInt
 
 from health_service.domain.measurements import Metric
 from health_service.schemas.internal.measurements import MeasurementRecordData
@@ -36,13 +36,16 @@ class MeasurementRecordResponse(Schema):
     submitted_at: BeijingDateTime = Field(
         alias="submittedAt", description="产品检测时间：服务端接受提交时刻（Asia/Shanghai），非原生采集起点"
     )
-    capture_method: Literal["fingertip", "fingertip_chest"] | None = Field(
+    capture_method: Literal["fingertip", "fingertip_chest", "face"] | None = Field(
         alias="captureMethod", description="自报采集方式；旧记录未知为 null"
     )
-    capture_mode: Literal["active"] | None = Field(
-        alias="captureMode", description="自报来源；未知为 null"
+    capture_mode: Literal["active", "passive"] | None = Field(
+        alias="captureMode", description="自报来源；接触式仅 active，face 允许 active/passive；未知为 null"
     )
-    duration_ms: int | None = Field(alias="durationMs", description="实际采集时长，毫秒；未知为 null")
+    duration_ms: StrictInt | None = Field(
+        alias="durationMs", ge=0, le=2**63 - 1,
+        description="冻结的实际整毫秒；face 允许 0，接触式大于 0；未知为 null，非配置目标",
+    )
     readings: tuple[MeasurementReadingResponse, ...] = Field(description="同一次结果的读数；血压成对")
     quality: MeasurementQualityResponse | None = Field(description="对应结果的实际质量；缺失或不合法为 null")
     risk_level: int | None = Field(alias="riskLevel", description="原 risk_level 编码；非风险指标为 null")

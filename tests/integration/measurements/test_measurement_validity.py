@@ -4,9 +4,11 @@ from copy import deepcopy
 from datetime import timedelta
 
 import pytest
+from django.db.models import JSONField, Value
 from health_service.domain.measurements import MEASUREMENT_DEFINITIONS, METRICS
 from health_service.infrastructure.persistence.measurements import (
-    latest_user_measurement, list_user_measurements,
+    latest_user_measurement,
+    list_user_measurements,
 )
 
 pytestmark = pytest.mark.django_db
@@ -28,10 +30,10 @@ def test_json_numeric_types_are_checked_before_cast_and_count(
     definition = MEASUREMENT_DEFINITIONS[metric]
     member = definition.sources[1].member
     good = scene_payload(bp=metric == "bloodPressure")["results"][member]["result"]
-    task = measurement_tasks(definition.algorithm_key, good)
+    task = measurement_tasks(definition.sources[0].algorithm_key, good)
     bad = deepcopy(good)
     bad[definition.readings[0].key] = bad_value
-    measurement_tasks(definition.algorithm_key, bad)
+    measurement_tasks(definition.sources[0].algorithm_key, bad)
     total, records = _query(measurement_tasks, metric)
     assert total == len(records) == 1
     assert records[0].task_id == task.pk
@@ -299,3 +301,105 @@ def test_unknown_and_example_algorithms_do_not_spoof_supported_payloads(
     measurement_tasks(algorithm, scene_payload())
     for metric in METRICS:
         assert _query(measurement_tasks, metric) == (0, ())
+
+
+@pytest.mark.parametrize("source", ["active", "passive"])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("hr", None), ("hr", True), ("hr", False), ("hr", "72.5"),
+        ("hr", {}), ("hr", []), ("hr", 0), ("hr", -1),
+        ("hr", "NaN"), ("hr", "Infinity"), ("hr", 10 ** 309),
+        ("validWindowCount", None), ("validWindowCount", True),
+        ("validWindowCount", False), ("validWindowCount", "4"),
+        ("validWindowCount", {}), ("validWindowCount", []),
+        ("validWindowCount", 0), ("validWindowCount", -1),
+        ("validWindowCount", 1.5), ("validWindowCount", 4.0),
+        ("source", None), ("source", True), ("source", []), ("source", "other"),
+        ("signalStatus", None), ("signalStatus", {}), ("signalStatus", "no_waveform"),
+        ("signalStatus", "no_valid_heart_rate"),
+        ("termination", None), ("termination", True), ("termination", []),
+        ("termination", "user_stop"), ("termination", "page_left"),
+        ("termination", "app_background"), ("termination", "interrupted"),
+    ],
+)
+def test_rppg_invalid_success_fields_are_excluded_before_count(
+    measurement_tasks, rppg_payload, source, key, value,
+):
+    """所有损坏字段在 SQL 中安全排除，不能由布尔或文本伪造数值。"""
+    algorithm = f"rppg.{source}.offline.hr.v1"
+    capture = {"capture_method": "face", "capture_mode": source, "duration_ms": 0}
+    good = measurement_tasks(algorithm, rppg_payload(source), **capture)
+    measurement_tasks(algorithm, rppg_payload(source, **{key: value}), **capture)
+    total, records = _query(measurement_tasks, "heartRate")
+    assert total == len(records) == 1
+    assert records[0].task_id == good.pk
+
+
+@pytest.mark.parametrize("source", ["active", "passive"])
+@pytest.mark.parametrize("payload", [None, [], [72], "72", 72, True])
+def test_rppg_damaged_top_level_json_is_safe(measurement_tasks, source, payload):
+    """即使整个历史结果不是对象也不会触发数字转换异常。"""
+    measurement_tasks(
+        f"rppg.{source}.offline.hr.v1",
+        Value(None, output_field=JSONField()) if payload is None else payload,
+        capture_method="face", capture_mode=source, duration_ms=1,
+    )
+    assert _query(measurement_tasks, "heartRate") == (0, ())
+
+
+@pytest.mark.parametrize("source", ["active", "passive"])
+@pytest.mark.parametrize("missing", ["hr", "validWindowCount", "source", "termination", "signalStatus"])
+def test_rppg_requires_all_query_eligibility_fields(
+    measurement_tasks, rppg_payload, source, missing,
+):
+    """缺失成功结论字段不产生记录，不从其他字段推断。"""
+    payload = rppg_payload(source)
+    del payload[missing]
+    measurement_tasks(
+        f"rppg.{source}.offline.hr.v1", payload,
+        capture_method="face", capture_mode=source, duration_ms=1,
+    )
+    assert _query(measurement_tasks, "heartRate") == (0, ())
+
+
+@pytest.mark.parametrize("source", ["active", "passive"])
+@pytest.mark.parametrize("corruption", ["missing_capture", "contact", "wrong_mode", "wrong_source"])
+def test_rppg_requires_source_bound_frozen_capture(
+    measurement_tasks, rppg_payload, source, corruption,
+):
+    """合法数据库属性仍须与任务算法和结果来源完全对应。"""
+    other = "passive" if source == "active" else "active"
+    capture = {"capture_method": "face", "capture_mode": source, "duration_ms": 1}
+    payload = rppg_payload(source)
+    if corruption == "missing_capture":
+        capture = {}
+    elif corruption == "contact":
+        capture = {"capture_method": "fingertip", "capture_mode": "active", "duration_ms": 1}
+    elif corruption == "wrong_mode":
+        capture["capture_mode"] = other
+    else:
+        payload["source"] = other
+    measurement_tasks(f"rppg.{source}.offline.hr.v1", payload, **capture)
+    assert _query(measurement_tasks, "heartRate") == (0, ())
+
+
+@pytest.mark.parametrize("source", ["active", "passive"])
+@pytest.mark.parametrize("termination", ["target_duration", "observation_timeout"])
+@pytest.mark.parametrize("hr", [1, 72.375123456789])
+def test_rppg_valid_numbers_and_normal_termination_never_expose_injected_quality(
+    measurement_tasks, rppg_payload, source, termination, hr,
+):
+    """正整数及小数心率都保留原值，零时长合法且注入百分制质量始终为空。"""
+    task = measurement_tasks(
+        f"rppg.{source}.offline.hr.v1",
+        rppg_payload(source, hr=hr, validWindowCount=1, termination=termination,
+                     quality={"score": 99, "threshold": 70}),
+        capture_method="face", capture_mode=source, duration_ms=0,
+    )
+    total, records = _query(measurement_tasks, "heartRate")
+    assert total == len(records) == 1
+    assert records[0].task_id == task.pk
+    assert records[0].readings[0].value == hr
+    assert records[0].quality is records[0].risk_level is None
+    assert records[0].duration_ms == 0

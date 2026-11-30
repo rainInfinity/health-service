@@ -62,7 +62,7 @@ class Task(AuditModel):
         max_length=16,
         null=True,
         blank=True,
-        db_comment="提交时冻结的采集来源；当前仅 active",
+        db_comment="提交时冻结的采集来源；接触式 active，面部 active/passive",
     )
     duration_ms = models.BigIntegerField(
         null=True,
@@ -194,6 +194,14 @@ class Task(AuditModel):
                         capture_method__in=["fingertip", "fingertip_chest"],
                         capture_mode="active",
                         duration_ms__gt=0,
+                    )
+                    | models.Q(
+                        capture_method__isnull=False,
+                        capture_mode__isnull=False,
+                        duration_ms__isnull=False,
+                        capture_method="face",
+                        capture_mode__in=["active", "passive"],
+                        duration_ms__gte=0,
                     )
                 ),
                 name="health_task_measurement_valid",

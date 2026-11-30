@@ -32,13 +32,15 @@ from health_service.application.tasks import (
     submit_user_task,
     upload_task_input,
 )
+from health_service.infrastructure.persistence import tasks as task_persistence
 from health_service.infrastructure.storage import LocalFileStorage, StorageArea
 from health_service.models import ChannelModelSelection, Profile, Task, TaskInputFile
+from health_service.schemas.internal.tasks import TaskMeasurementData
 
 from tests.integration.algorithm_fixtures import TEST_ALGORITHM_KEY
 
 
-def _create_draft(*, username: str):
+def _create_draft(*, username: str, algorithm_key: str = TEST_ALGORITHM_KEY):
     """创建当前选择已发布测试算法版本的普通渠道草稿。"""
     user = get_user_model().objects.create_user(
         username=username,
@@ -48,7 +50,7 @@ def _create_draft(*, username: str):
     version_draft = create_model_version(
         model_id=model.model_id,
         version="1.0",
-        algorithm_key=TEST_ALGORITHM_KEY,
+        algorithm_key=algorithm_key,
         params=None,
     )
     version = publish_model_version(version_id=version_draft.version_id)
@@ -462,3 +464,129 @@ def test_failed_task_cannot_be_resubmitted_or_have_snapshot_replaced(tmp_path):
     assert record.profile_snapshot == snapshot
     assert record.submitted_at == submitted_at
     assert record.failure_code == "INFERENCE.INVALID_INPUT"
+
+
+def _upload_rppg(*, user_id: int, task_id: int):
+    """登记完整四文件；内容有意不可执行，证明提交不负责解析信号。"""
+    return tuple(
+        upload_task_input(
+            task_id=task_id, user_id=user_id, channel="ios-cn", logical_name=name,
+            source_filename=f"{name}.{extension}",
+            source=SimpleUploadedFile(
+                f"{name}.{extension}", b"not parsed during submission\n",
+                content_type="application/json" if extension == "json" else "text/csv",
+            ),
+        )
+        for name, extension in (("session", "json"), ("pulse", "csv"), ("hr", "csv"), ("beat", "csv"))
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "algorithm_key",
+    [TEST_ALGORITHM_KEY, "rppg.active.offline.hr.v1", "rppg.passive.offline.hr.v1"],
+)
+@pytest.mark.parametrize(
+    "attributes",
+    [None, ("fingertip", "active", 1), ("fingertip_chest", "active", 1),
+     ("fingertip", "active", 0), ("fingertip_chest", "active", 0),
+     ("fingertip", "passive", 1), ("fingertip_chest", "passive", 1),
+     ("face", "active", 0), ("face", "passive", 0)],
+)
+def test_submission_binds_measurement_to_fixed_algorithm(tmp_path, algorithm_key, attributes):
+    """固定算法决定采集准入，旧缺失兼容；拒绝时不冻结任何提交字段。"""
+    user, _model, _version, task = _create_draft(
+        username="submit-source-binding", algorithm_key=algorithm_key
+    )
+    measurement = (
+        TaskMeasurementData(
+            capture_method=attributes[0], capture_mode=attributes[1], duration_ms=attributes[2]
+        )
+        if attributes is not None else None
+    )
+    expected_mode = {
+        "rppg.active.offline.hr.v1": "active", "rppg.passive.offline.hr.v1": "passive"
+    }.get(algorithm_key)
+    accepted = (
+        attributes is not None and attributes[:2] == ("face", expected_mode)
+        if expected_mode is not None
+        else attributes is None or (
+            attributes[0] != "face" and attributes[1] == "active" and attributes[2] > 0
+        )
+    )
+    with override_settings(
+        TASK_DATA_ROOT=tmp_path / "tasks", MODEL_ARTIFACT_ROOT=tmp_path / "artifacts",
+        MAX_UPLOAD_BYTES=1024,
+    ):
+        if expected_mode is None:
+            _upload_ppg(user_id=user.pk, task_id=task.task_id)
+        else:
+            _upload_rppg(user_id=user.pk, task_id=task.task_id)
+        selected_before = list(
+            TaskInputFile.objects.filter(task_id=task.task_id).order_by("pk").values()
+        )
+        if accepted:
+            submitted = submit_user_task(
+                task_id=task.task_id, user_id=user.pk, channel="ios-cn",
+                measurement=measurement, client_metadata={"private": "frozen"},
+            )
+            record = Task.objects.get(pk=task.task_id)
+            assert submitted.status == "SUBMITTED"
+            assert record.submitted_at == submitted.submitted_at
+            assert record.profile_snapshot is not None
+            assert record.client_metadata == {"private": "frozen"}
+            assert (record.capture_method, record.capture_mode, record.duration_ms) == (
+                attributes if attributes is not None else (None, None, None)
+            )
+        else:
+            with pytest.raises(TaskInputInvalid):
+                submit_user_task(
+                    task_id=task.task_id, user_id=user.pk, channel="ios-cn",
+                    measurement=measurement, client_metadata={"private": "rejected"},
+                )
+            record = Task.objects.get(pk=task.task_id)
+            assert record.status == "DRAFT"
+            assert record.profile_snapshot is None
+            assert record.client_metadata is None
+            assert record.submitted_at is None
+            assert (record.capture_method, record.capture_mode, record.duration_ms) == (None, None, None)
+        assert list(
+            TaskInputFile.objects.filter(task_id=task.task_id).order_by("pk").values()
+        ) == selected_before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("mode", ["active", "passive"])
+def test_rppg_measurement_and_submission_snapshot_roll_back_together(tmp_path, monkeypatch, mode):
+    """冻结写入后的异常必须连同属性、资料、元数据、提交时间一起回滚。"""
+    user, _model, _version, task = _create_draft(
+        username="submit-rppg-rollback", algorithm_key=f"rppg.{mode}.offline.hr.v1"
+    )
+    mark_submitted = task_persistence.mark_task_submitted
+
+    def fail_after_freezing(**kwargs):
+        """在真实数据库提交更新之后触发异常，而不是绕过持久化。"""
+        mark_submitted(**kwargs)
+        raise RuntimeError("冻结后事务失败")
+
+    with override_settings(
+        TASK_DATA_ROOT=tmp_path / "tasks", MODEL_ARTIFACT_ROOT=tmp_path / "artifacts",
+        MAX_UPLOAD_BYTES=1024,
+    ):
+        _upload_rppg(user_id=user.pk, task_id=task.task_id)
+        monkeypatch.setattr(task_persistence, "mark_task_submitted", fail_after_freezing)
+        with pytest.raises(RuntimeError, match="冻结后事务失败"):
+            submit_user_task(
+                task_id=task.task_id, user_id=user.pk, channel="ios-cn",
+                measurement=TaskMeasurementData(
+                    capture_method="face", capture_mode=mode, duration_ms=0
+                ),
+                client_metadata={"private": "rolled-back"},
+            )
+    record = Task.objects.get(pk=task.task_id)
+    assert record.status == "DRAFT"
+    assert record.profile_snapshot is None
+    assert record.client_metadata is None
+    assert record.submitted_at is None
+    assert (record.capture_method, record.capture_mode, record.duration_ms) == (None, None, None)
+    assert TaskInputFile.objects.filter(task_id=task.task_id, is_selected=True).count() == 4

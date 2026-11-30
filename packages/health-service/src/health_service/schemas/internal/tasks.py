@@ -12,12 +12,12 @@ class TaskMeasurementData(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    capture_method: Literal["fingertip", "fingertip_chest"] = Field(
+    capture_method: Literal["fingertip", "fingertip_chest", "face"] = Field(
         description="客户端自报采集方式，不证明身体位置或医学有效性"
     )
-    capture_mode: Literal["active"] = Field(description="客户端自报主动采集来源")
+    capture_mode: Literal["active", "passive"] = Field(description="客户端自报采集来源")
     duration_ms: StrictInt = Field(
-        gt=0, le=2**63 - 1, description="实际时长，严格正整数毫秒"
+        ge=0, le=2**63 - 1, description="实际整毫秒；face 允许零，接触式必须大于零"
     )
 
 

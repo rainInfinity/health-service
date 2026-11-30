@@ -19,17 +19,17 @@ class SubmitMeasurementRequest(Schema):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=False)
 
-    capture_method: Literal["fingertip", "fingertip_chest"] = Field(
-        alias="captureMethod", description="指尖或指尖加胸部采集方式"
+    capture_method: Literal["fingertip", "fingertip_chest", "face"] = Field(
+        alias="captureMethod", description="指尖、指尖加胸部或面部采集方式"
     )
-    capture_mode: Literal["active"] = Field(
-        alias="captureMode", description="采集来源，当前仅支持主动采集"
+    capture_mode: Literal["active", "passive"] = Field(
+        alias="captureMode", description="采集来源；接触式仅允许 active，face 允许 active/passive"
     )
     duration_ms: StrictInt = Field(
         alias="durationMs",
-        gt=0,
+        ge=0,
         le=2**63 - 1,
-        description="实际采集时长，严格正整数毫秒，不超过有符号 64 位上限",
+        description="原生单调正式测量边界确定的实际整毫秒，非配置目标；face 未开始测量可为 0，接触式必须大于 0；不超过有符号 64 位上限",
     )
 
 
@@ -45,5 +45,5 @@ class SubmitTaskRequest(Schema):
     )
     measurement: SubmitMeasurementRequest | None = Field(
         default=None,
-        description="可选完整采集属性；缺省或 null 表示未知，不推断默认值",
+        description="RPPG 必须提供 face 及与固定算法一致的 active/passive；旧算法可缺省或为 null，表示未知，不推断默认值",
     )
