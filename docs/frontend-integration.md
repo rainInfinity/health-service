@@ -759,6 +759,71 @@ PPG CSV 规则见第 6.1.2 节。HR、BR 前置同源复用共享模块，但每
 
 此时不展示任何血压值，不保存指标或提供输出文件；不能把任务 `SUCCEEDED` 当成血压测量成功。若为场景整体超时等自身错误，则使用第 6.5.4 节的任务级失败结构，不返回上述 `bp` 汇总。
 
+### 6.7 主动／无扰面部 RPPG 心率
+
+#### 6.7.1 算法与四文件合同
+
+两个模型仅汇总手机已计算的频谱心率，不在服务端重做滤波、频谱、逐搏或百分制评分。`isExample=false` 表示正式执行器，不表示医学认证；当前原生产物来自 Android，其他渠道目录可用不等于对应平台已交付原生采集。
+
+| 来源 | modelCode | algorithmKey | 首版 |
+|---|---|---|---|
+| 主动面部 | `rppg.active.offline.hr` | `rppg.active.offline.hr.v1` | `1.0.0` |
+| 无扰面部 | `rppg.passive.offline.hr` | `rppg.passive.offline.hr.v1` | `1.0.0` |
+
+模型无制品、无必需健康资料、仅接受空参数。使用目录真实 `modelId`，不得创建时传算法、版本或 sessionId。四输入必须完整保存，不截断 CSV 或新增摘要文件：
+
+| 原生文件 kind | 上传 logicalName | 上传文件名 | MIME |
+|---|---|---|---|
+| `session` | `session` | `session.json` | `application/json` |
+| `pulse` | `pulse` | `pulse.csv` | `text/csv` |
+| `heart-rate` | `hr` | `hr.csv` | `text/csv` |
+| `instant-heart-rate` | `beat` | `beat.csv` | `text/csv` |
+
+文件名是 multipart 的文件名，不是 logicalName；原生磁盘路径不上传为字段。每次只上传一个文件。三个 CSV 固定 UTF-8 表头依次为：
+
+```csv
+segmentIndex,sampleIndex,timeMs,value
+```
+
+```csv
+segmentIndex,windowStartNs,windowEndNs,heartRateBpm,valid,reason,spectralSnrDb
+```
+
+```csv
+segmentIndex,previousPeakTimestampNs,peakTimestampNs,intervalNs,heartRateBpm
+```
+
+`session.json` 必须为 `schemaVersion="rppg-session-v2"`、布尔 `complete=true` 的定稿对象；包含非空 sessionId、active/passive source、algorithmVersion、sensorTimeOriginNs、UTC startedAt/finishedAt、完整冻结 config、cameraSummary、termination、signalStatus、sampleCounts、segmentRanges。config 保留原生 configVersion、相机请求、就绪、采样、POS、滤波、窗口、质量、逐搏和缓冲设置；cameraSummary 保留请求／实际提交配置、调整、可空 actualFrame 和 observedFps，不以当前手机默认配置替换快照。
+
+纳秒在 JSON 中是十进制字符串，在 CSV 中是整数文本；不得先经 JavaScript Number 或二进制浮点往返。pulse.timeMs 是相对 sensorTimeOriginNs 的十进制毫秒，最多六位小数，精确换算至整数纳秒。工程样例使用 `sensorTimeOriginNs="9007199254740993"` 和 `timeMs=0.000001`，首样本绝对时间为 `9007199254740994`，不能丢失这 1 ns 身份。
+
+片段、样本索引、窗口时间和峰序列按原顺序校验，不排序修复或拼接片段；相同 segmentIndex/windowStartNs/windowEndNs 的窗口拒绝重复。sampleCounts 的 pulseSamples、heartRateWindows、validHeartRateWindows、rejectedHeartRateWindows 与实际记录一致；segmentRanges 的片段、首末样本索引、firstTimeNs/lastTimeNs、sampleCount 与 pulse 一致。beat 的峰差须等于正 intervalNs，所有必需数值有限，布尔值不能冒充数值。
+
+hr.valid 只接受小写 `true/false`；有效窗必须有有限正 heartRateBpm，无效窗该列为空；spectralSnrDb 可空，非空必须有限。reason 走标准 CSV 转义，逗号、双引号或换行必须正确引用，不逐行 split。beat 只有表头合法；无信号时三个 CSV 均只有表头也合法，前提是计数、范围和 signalStatus 一致。有有效窗为 valid_heart_rate；无有效窗但有波形或评估窗为 no_valid_heart_rate；均无为 no_waveform。
+
+旧 v1、缺文件、未定稿、类型／计数／范围／RR 冲突均为 `INFERENCE.INVALID_INPUT`，不是无信号。上传和提交不解析这些内容，输入内容校验发生在执行时。
+
+#### 6.7.2 成功与无信号
+
+仅对全部有效频谱窗等权求算术平均，保留精度，不按 SNR、长度或片段加权，不使用逐搏均值，也不套 PPG 评分门槛。例如三个有效窗为 70.125、80.25、90.75，另有拒绝窗及空 beat，真实执行器成功载荷恰为：
+
+```json
+{
+  "hr": 80.375,
+  "sessionId": "engineering-rppg-session",
+  "source": "active",
+  "validWindowCount": 3,
+  "algorithmVersion": "native-rppg-engineering-v2",
+  "configVersion": "rppg-experiment-v2-3s",
+  "termination": "target_duration",
+  "signalStatus": "valid_heart_rate"
+}
+```
+
+以上为工程合同样例，不是手机或临床测量证据。无扰结果 source 为 passive，并绑定无扰算法；不能跨来源混用。`result` 无 quality、内部路径和 output_files；输出文件集合为空，不复制波形或生成摘要。成功事务保存完整结果和发布版本选中的 hr 投影，二者同值；未选择投影也不妨碍健康查询。原四文件按上传回执 fileId 下载。
+
+正常完成且四文件自洽、但没有有效频谱窗口时，任务为 `FAILED/result=null`，`failureCode="INFERENCE.QUALITY_REJECTED"`、`qualityFailure={"reason":"NO_VALID_SIGNAL","details":null}`；没有评分、阈值、hr=0、指标或输出文件。即使存在合法逐搏也不替代频谱心率。损坏输入优先输入失败；输出字段、来源或指标不一致则 `RESULT.INVALID_OUTPUT`，不保存部分成功。
+
 ## 7. 用户端推理任务与文件
 
 ### 7.1 接口顺序与状态
@@ -855,7 +920,7 @@ file=选中的文件二进制
 
 ### 7.4 最终提交、资料快照与采集属性
 
-最终提交兼容不传请求体的旧客户端。新客户端可提供以下 JSON 请求体：
+既有非 RPPG 算法最终提交兼容不传请求体的旧客户端；RPPG 必须提供非空且来源匹配的 measurement。新客户端可提供以下 JSON 请求体：
 
 ```json
 {
@@ -879,9 +944,15 @@ file=选中的文件二进制
 
 服务端把该对象作为独立任务快照保存，不并入健康资料；元数据用于任务留档和排查，具体算法可按自身契约选择是否消费。缺省元数据不会阻止推理。客户端自报值不能证明设备真实身份；不要提交密码、令牌等敏感信息。普通任务摘要、详情和日志不包含元数据内容，也没有普通用户查询接口。
 
-`measurement` 与私有 `clientMetadata` 独立；可以省略或为 `null`，不提供时保持未知。非空对象必须同时包含三项：`captureMethod` 只允许 `fingertip`、`fingertip_chest`，`captureMode` 只允许 `active`，`durationMs` 是 `1–9223372036854775807` 的严格整数毫秒，拒绝布尔、字符串和小数。空对象、缺字段、额外键或非法值返回 `422 INVALID_INPUT`；不能传入 `capturedAt`、`submittedAt`、账号、渠道、模型或版本覆盖。
+`measurement` 与私有 `clientMetadata` 独立。旧非 RPPG 请求可以省略或传 null，保持未知；RPPG 必填非空对象。非空时三项必须齐全：接触式 `fingertip/fingertip_chest` 只允许 active 与严格正时长；面部 face 允许 active/passive 与零或正时长，且仅对应 RPPG 算法可用。durationMs 是不超过 `9223372036854775807` 的严格整数毫秒，拒绝布尔、字符串、小数、null、负数；零只对 face 合法。空对象、缺字段、额外键、算法与来源不匹配均为 `422 INVALID_INPUT`，任务仍是草稿；不能传 capturedAt、submittedAt、账号、渠道、模型或版本覆盖。
 
 三项在同一提交事务中与资料、元数据及首次 `submittedAt` 一起冻结；回滚时全部回滚，重复或并发提交至多一份成功，后续请求返回 409，后台执行不会改写。采集属性是客户端自报记录，不证明设备身份、身体位置或医学有效性；服务端不从算法、输入文件或目标时长补造缺失属性。
+
+RPPG 时长必须由原生在同一单调时间轴上按正式测量开始和逻辑停止边界计算并冻结，未进入正式测量为 0。它不包括找脸、相机打开、观察或文件收尾，不得用配置目标（如 30 秒／12 秒）、会话墙钟差、pulse 跨度或页面计时替代。恢复同步仍须读到该轮实际值；后端不从 session.json 推断或补造时长。示例：
+
+```json
+{"measurement":{"captureMethod":"face","captureMode":"passive","durationMs":12001}}
+```
 
 服务端检查任务仍是草稿、固定版本仍为渠道当前选择、每个必需输入都已选中且物理文件可读，再冻结当前完整健康资料和提交时计算的年龄。
 
@@ -1009,14 +1080,37 @@ file=选中的文件二进制
 | metric | readings code / unit | 来源 |
 |---|---|---|
 | `bloodPressure` | `sbp`、`dbp` / `mmHg`，同一任务成对 | `ppg_acc.active.offline.bp.v1` 或场景 `bp` 成员 |
-| `heartRate` | `hr` / `beats_per_minute` | `ppg.active.offline.hr.v1` 或 PPG v2 `hr` 成员 |
+| `heartRate` | `hr` / `beats_per_minute` | 独立 PPG HR、PPG v2 hr 成员，或主动／无扰 RPPG 顶层 hr |
 | `respirationRate` | `br` / `breaths_per_minute` | `ppg.active.offline.br.v1` 或 PPG v2 `br` 成员，使用自身质量与成功状态 |
 | `oxygenSaturation` | `spo2` / `percent` | `ppg.active.offline.spo2.v1` 或场景 `spo2` 成员 |
 | `diabetesRisk` | `diabetes_probability` / `ratio`，取原 `prob` | `ppg.active.offline.diabetes.v1` 或场景 `diabetes` 成员 |
 
 `recordId` 为 `<taskId>:<metric>`，同任务的不同指标身份不同。`modelId/versionId/version` 来自任务固定版本；场景时为场景版本，`algorithmKey` 为实际成功成员算法，不是成员独立模型发布版本，也不随渠道当前选择变化。读数原值不舍入、限幅或重新分级；`quality` 仅保留实际合法 `score/threshold`，缺失或非法为 null。风险的 `riskLevel` 保留原 `risk_level` 的 0/1/2 编码，其余指标为 null；概率不是血糖值或临床患病概率解释。
 
-仅正式独立算法和两个已支持场景的有效成功结果参与查询。任务未成功、场景成员失败、`ALL_FAILED`、示例和未知算法不生成记录，血压缺一项不跨任务拼接；每个指标独立回退到此前最新有效结果。已保存 `submittedAt` 的旧任务即使没有可选指标投影，也从权威 `result` 返回有效读数；旧采集属性均为 null，不回填、不重跑、不改原结果或投影集合。完整报告与波形继续通过关联任务及受权文件接口读取；健康记录不公开资料、私有元数据、内部诊断、原始数据或本地路径。
+RPPG 与 PPG 共用 heartRate，不增加专用指标或端点。RPPG 的 algorithmKey 返回实际 active/passive 算法，captureMethod=face、captureMode 为冻结来源、durationMs 为冻结实际时长；quality 恒为 null，SNR 不是百分制分数。latest.heartRate 跨全部合法来源按 submittedAt／任务 ID 倒序选一条，不给每种传感器拆槽。正常无信号失败不覆盖此前有效值；跨日补传沿用服务端提交日，不改成采集日。历史计数／分页前排除损坏的 RPPG 载荷，未配置 hr 投影仍可从权威结果读取。不同采集来源不自动混算统计。
+
+本机测试环境任务 24 的实际 `latest.heartRate` 与当日 history 第一条相同（工程输入，不是真机证据）：
+
+```json
+{
+  "recordId": "24:heartRate",
+  "taskId": 24,
+  "metric": "heartRate",
+  "submittedAt": "2026-11-27 18:06:24",
+  "captureMethod": "face",
+  "captureMode": "passive",
+  "durationMs": 12001,
+  "readings": [{"code": "hr", "value": 72.375, "unit": "beats_per_minute"}],
+  "quality": null,
+  "riskLevel": null,
+  "modelId": 10,
+  "versionId": 11,
+  "version": "1.0.0",
+  "algorithmKey": "rppg.passive.offline.hr.v1"
+}
+```
+
+仅受支持的正式独立算法（包括两个 RPPG）和两个场景的有效成功结果参与查询。任务未成功、场景成员失败、ALL_FAILED、示例和未知算法不生成记录，血压缺一项不跨任务拼接；每个指标独立回退到此前最新有效结果。旧采集属性缺失保持 null，不从算法名回填。完整报告与原文件继续通过关联任务及受权文件接口读取；健康记录不公开资料、私有元数据、内部诊断、原始数据或本地路径。
 
 HR、BR 不再同成同败：场景分别读取 `results.hr.result.hr`、`results.br.result.br`，BR 失败仍产生成功 HR 记录，反之亦然。BR 合法范围为 `[8,20]`，查询不造数；旧融合与旧 PPG 场景 v1 不属于现行支持映射。
 
@@ -1027,6 +1121,22 @@ HR、BR 不再同成同败：场景分别读取 `results.hr.result.hr`、`result
 未经确认可比性时，按采集方式、采集来源、实际成员算法及固定 `versionId` 保守分组；缺失来源保持未知，不自动与明确来源合并。同名指标不代表跨来源或版本可直接求均值。风险档位不求均值，也不因返回概率就默认开放风险趋势。
 
 SDK 和前端仍需在各自仓库接入 DTO、串联提交及查询、完整区间加载和整段刷新；本后端变更不代表这些客户端已完成接入，也不代表联调环境模型、制品和消费者已部署。未新增记录详情、固定快照、历史聚合或医学评估端点。
+
+### 7.9 RPPG 正常完成与页面外恢复同步
+
+登录是面部采集入口的前置条件，不隐式开始测量。两种来源都只同步正常结束的完整产物：target_duration 或 observation_timeout。正常结束即使 no_valid_heart_rate/no_waveform 也上传全部四文件；观察超时且未进入正式测量时提交 durationMs=0。user_stop、page_left、app_background、interrupted 不创建任务、不上传；错误调用进入服务端后执行器仍拒绝，不保存部分成功。
+
+按以下顺序实现页面外持久同步，而不是在页面卸载时丢失异步请求：
+
+1. 在原账号／渠道下保存 sessionId、source、原生实际 durationMs、四文件路径及完整正常结束结论；禁止新登录账号接管旧产物。
+2. 认证有效后读取当前渠道目录，使用与 source 对应模型的真实 modelId；仅以 modelId 创建，收到 201 后立即持久保存 taskId 和固定版本。
+3. 按第 6.7.1 节 kind 映射逐份上传，持久保存每份 fileId/logicalName/isSelected 回执；等待四个成功回执后才提交。
+4. 提交匹配的 face measurement，与 clientMetadata 分开；200 SUBMITTED 不是心率成功。此后仅查询已知任务，直到终态，并按成功／无信号／输入失败分别展示。
+5. 断网、离页或重启后只在原账号原渠道认证有效时恢复已知 taskId：DRAFT 才继续上传和提交，SUBMITTED/RUNNING 只查询，SUCCEEDED/FAILED 不再上传或提交。不用当前配置重新计算旧会话时长。
+
+创建每次成功都是 201，没有 sessionId 幂等键或服务端去重；创建已成功但响应丢失，重建仍可能产生重复任务及健康记录。本地串行和持久进度仅降低风险，不能保证去重；列表也不能证明某轮 session 唯一。已知 taskId 的上传响应丢失后同名重传新增历史记录，旧文件不覆盖，提交后重传／重复提交为 409，不成功重放。详情不含 selectedInputs 或输入回执集合，不能从详情重建本地回执。
+
+四原文件在成功和失败后都继续受本人及来源渠道鉴权下载；不存在 RPPG 输出文件副本。登出后的无扰启停和本地文件清理策略尚需客户端产品确认，本合同只要求不得跨账号续传，不替客户端作这两个决策。
 
 ## 8. 管理端模型管理
 
@@ -1142,6 +1252,19 @@ PUT 是替换完整投影集合，不是追加；空数组表示清空，重复�
 
 管理页面需明确已有 ID 和配置数据的来源，例如本次创建响应或受控的联调配置。不要用普通渠道目录冒充管理端全量模型列表，也不要把浏览器缓存作为发布配置的权威来源。完整后台所需的新增查询能力需另行约定，不属于当前对接范围。
 
+### 8.6 RPPG 零制品发布步骤
+
+先部署采集属性迁移，以及同时理解两算法的 API／消费者；旧进程不得领取新任务。使用 manager 登录与第 8.1 节既有接口，逐模型执行：
+
+1. 对缺失模型 POST `/api/v1/manager/models`，code/name 分别为 `rppg.active.offline.hr`／“主动面部心率”和 `rppg.passive.offline.hr`／“无扰面部心率”；保存真实 modelId。已存在模型先核对受控记录和版本列表，不重复创建或覆盖。
+2. POST `/api/v1/manager/models/{model_id}/versions`，传 `{"version":"1.0.0","algorithmKey":"rppg.active.offline.hr.v1","params":{}}`；无扰使用 passive key。保存真实 versionId。零制品，不调用制品上传接口或上传占位文件。
+3. 核对既有 hr 为 number/beats_per_minute，不修改其语义；缺失时按第 8.3 节创建。PUT `/api/v1/manager/model-versions/{version_id}/metrics`，传 `{"metricCodes":["hr"]}`。
+4. POST `/api/v1/manager/model-versions/{version_id}/publish`，无请求体；核对返回 algorithmKey、1.0.0 和非空 publishedAt。发布不自动配置渠道。
+5. 本次用户已授权验证后向测试环境五普通渠道发布：逐渠道 PUT `/api/v1/manager/channels/{channel}/models/{model_id}/selection`，传 `{"versionId":实际版本ID}`；不配置 manager、不改其他模型选择。生产环境需单独授权。
+6. 分别以每个普通渠道登录取得令牌，GET `/api/v1/{channel}/models?limit=100`，核对两个模型真实 modelId/versionId、1.0.0、四 requiredInputs、isExample=false；管理版本响应核对精确算法。其他平台原生采集能力仍需另验，不能从目录推导。
+
+发布后实际跑主动有效、无扰有效、正常无信号和零时长空信号任务，核对四文件下载、完整结果、所选投影及 latest/history。工程输入只能证明后端链路；Android 真机实际时长、离线恢复、账号切换和中断零请求的证据不能由这些测试替代。
+
 ## 9. 完整联调示例
 
 ### 9.1 环境准备
@@ -1213,7 +1336,20 @@ curl --include --request POST "$BASE_URL/api/v1/$CHANNEL/tasks/$TASK_ID/files" \
 - [ ] 场景顶层失败字段在正常汇总时为空，成员质量拒绝仍可读取；只下载顶层 `result.output_files` 中已登记的带前缀逻辑名，全部失败时没有此对象。
 - [ ] 独立 HR、BR `1.0.0` 及 PPG v2 `2.0.0` 在五普通渠道按实际 ID 配置；先对照验证再清测试推理历史与退役旧版本。PPG v2 四成员完整，BR 失败仍保留成功 HR；健康查询独立产生记录。旧验收记录不作为新版本通过证据，PPG+ACC/BP 配置不变。
 
-### 10.2 常见问题
+### 10.2 RPPG 外部客户端对齐清单
+
+下列工作属于 health-cv-app／SDK，本文交付请求与响应合同，不代表已修改或验收客户端：
+
+- [ ] 原生从正式测量单调边界给出实际整数 durationMs，并保证完成后／进程恢复可读；未进入测量为 0，不用配置目标代替。
+- [ ] SDK 的提交、详情及健康 DTO 支持 face、active/passive、零时长，保留旧缺失为 null；提交必须传齐三项。
+- [ ] 面部入口要求登录，但登录不启动采集；同步记录固定原账号和渠道，换账号不改归属、不上传旧账号文件。
+- [ ] 只挑选完整且正常自动结束的 v2 四文件；正常无心率仍上传，提前停止或中断不产生创建／上传请求。
+- [ ] 页面外持久保存 taskId、四文件路径、实际时长、上传回执及同步阶段；按第 7.9 节恢复，明确创建回执丢失可能重复。
+- [ ] 用实际 Android 正常产物对照有效窗均值和原生时长，记录网络／任务证据；验证无信号无健康记录、断网原账号恢复、换账号隔离和中断零请求。
+
+无扰登出后的启停和本地清理策略仍由客户端确认；不得把未决策略写成已实现能力。
+
+### 10.3 常见问题
 
 | 现象 | 检查方向 |
 |---|---|
@@ -1229,3 +1365,76 @@ curl --include --request POST "$BASE_URL/api/v1/$CHANNEL/tasks/$TASK_ID/files" \
 | 422 没有具体字段错误 | 当前只返回统一安全错误；前端本地校验并结合当前操作提示，附 `requestId` 联调 |
 
 新增页面若依赖当前未提供的接口，应先约定后端契约；不要以客户端缓存、静态假数据或猜测的 URL 代替真实服务能力。
+
+### 10.4 RPPG 后端工程验收记录
+
+2026-11-27 在本机测试服务 `http://127.0.0.1:8000` 完成迁移及发布，使用项目 uv 环境和真实 API／隔离执行进程。公网测试域名请求出现连接重置／TLS 错误，本记录不宣称公网访问已验证。
+
+`health_service.0012_task_face_measurement` 迁移成功，API 自动重载新实现后读取 OpenAPI 为 HTTP 200；消费者重启加载相同代码。通过 manager 实际登录、创建模型和 1.0.0 版本、配置 hr、零制品发布及选择渠道，再逐普通渠道登录核对目录：
+
+| 模型 | modelId | versionId | 版本 |
+|---|---:|---:|---|
+| `rppg.active.offline.hr` | 9 | 10 | `1.0.0` |
+| `rppg.passive.offline.hr` | 10 | 11 | `1.0.0` |
+
+两模型均在 android-cn、android-intl、ios-cn、ios-intl、wxapp 可见，四输入完整、isExample=false；manager 未配置，其他模型的 35 条渠道选择逐项比较未变。上述 ID 只是本机此次真实值，客户端仍从当前渠道目录获取。
+
+以 test-user-01 在 android-cn 上传工程四文件并走真实消费者：
+
+| 场景 | taskId | durationMs | 任务结局 | hr |
+|---|---:|---:|---|---:|
+| 主动有效 | 23 | 30001 | SUCCEEDED | 80.375 |
+| 无扰有效 | 24 | 12001 | SUCCEEDED | 72.375 |
+| 正常无有效窗 | 25 | 30001 | FAILED／NO_VALID_SIGNAL | — |
+| observation_timeout 空信号 | 26 | 0 | FAILED／NO_VALID_SIGNAL | — |
+
+16 份输入均通过 fileId 下载并与上传字节一致，同账号其他渠道读取均为 404；成功结果恰为八字段、无 output_files，hr 投影与权威结果相同，失败无投影。最新心率仍为任务 24，当日 history.total=2，仅含任务 24、23；原其他指标仍可读取。第 6.7.2 节成功样例另通过真实算法入口产出，三个 CSV 表头也与生成文件逐项核对。
+
+定向验证命令：
+
+```sh
+uv run --locked --all-packages pytest --reuse-db --import-mode=importlib \
+  tests/unit/inference/rppg tests/unit/inference/hr tests/unit/inference/br \
+  tests/unit/inference/scenes tests/unit/test_inference_algorithms.py \
+  tests/unit/test_inference_quality.py tests/unit/test_execution_failure_mapping.py \
+  tests/unit/test_measurement_mapping.py tests/integration/models/test_task_measurement.py \
+  tests/integration/api/test_task_submissions.py \
+  tests/integration/catalog/test_task_submissions.py \
+  tests/integration/catalog/test_task_selection_race.py \
+  tests/integration/api/test_task_file_downloads.py tests/integration/api/test_task_inputs.py \
+  tests/integration/api/test_tasks.py tests/integration/measurements \
+  tests/integration/api/test_measurements.py tests/integration/api/test_measurement_workflow.py \
+  tests/integration/workflows/test_rppg_workflow.py -q
+
+uv run --locked --all-packages pytest --reuse-db --import-mode=importlib \
+  tests/unit/inference/rppg/test_algorithm.py::test_normal_no_signal_reuses_unscored_quality_contract -q
+uv run --locked --package health-service python manage.py makemigrations health_service --check --dry-run
+uv run --locked --package health-service python manage.py migrate health_service
+openspec validate integrate-active-passive-rppg --strict
+```
+
+首次默认导入模式因既有 HR／BR 同名测试模块收集冲突而未执行；切换 importlib 后为 1091 passed、8 failed。8 项均因新增测试误断言内部质量明细布局；删除该私有布局断言、保留公开失败合同后，仅重跑受影响的 8 项，全部通过，合计 1099 个用例验证完成，未再次跑全组。既有 SciPy／pyPPG 弃用及数值精度警告未在本次修改。
+
+对本次新增和修改的 Python 文件运行 `uv run --locked --all-packages ruff check <修改文件列表>`，修正导入排序等诊断后全部通过；最终测试断言文件另单独通过 Ruff。迁移漂移检查无变化，OpenSpec strict 校验通过。临时验收脚本在验证后删除，长期回归保留在规定测试目录。
+
+Android 真机的实际时长、正常无信号上传、断网恢复、换账号隔离和中断零网络请求尚未验收，OpenSpec 6.4 保持未完成；后端工程验收不替代外部客户端交付。
+
+### 10.5 RPPG 目录规范与采集校验职责修正
+
+正式算法改为沿用现有目录和命名：`algorithms/rppg_active_offline_hr_v1/`、`algorithms/rppg_passive_offline_hr_v1/` 各有 `algorithm.py`、对应算法常量和包导出。四文件解析、原生会话类型及共享汇总执行器位于 `utils/rppg_input.py`、`rppg_session.py`、`rppg_types.py`、`rppg_hr.py`；旧顶层 rppg 模块已删除，不留转发或别名。
+
+移除本次在采集请求、内部 DTO、任务响应及健康响应新增的四处 model_validator。类型、枚举、必填、StrictInt 和数值范围由 Pydantic 字段声明校验；方式／来源／时长的业务组合与算法绑定只在提交应用层统一检查，数据库成组约束保持不变。非法接触式来源或零时长仍为 HTTP 422，任务及快照保持草稿原值。原有管理配置和日期区间校验未改。
+
+本次修正定向验证：
+
+```sh
+uv run --locked --all-packages pytest --reuse-db --import-mode=importlib \
+  tests/unit/inference/rppg tests/unit/test_inference_algorithms.py \
+  tests/integration/api/test_task_submissions.py \
+  tests/integration/catalog/test_task_submissions.py \
+  tests/integration/models/test_task_measurement.py \
+  tests/integration/api/test_measurements.py \
+  tests/integration/workflows/test_rppg_workflow.py -q
+```
+
+结果为 590 passed（76.30 秒）。修正文件 Ruff 检查通过，迁移漂移检查无变化，代码和测试无旧模块引用。算法 key、成功结果、API 字段及现有模型 ID／发布版本均未改变，未重新发布模型；真机联调 6.4 仍未完成。
