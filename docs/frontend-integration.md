@@ -111,13 +111,13 @@ JSON 业务响应统一为：
 
 | HTTP | `code` | 前端处理建议 |
 |---|---|---|
-| 401 | `INVALID_CREDENTIALS` | 登录失败；提示用户名或密码错误，不触发刷新 |
+| 401 | `INVALID_CREDENTIALS` | 登录或当前密码验证失败；提示密码错误，不自动刷新或重发修改 |
 | 401 | `INVALID_TOKEN` | Access 业务请求可进入一次受控刷新；刷新本身失败则要求重新登录 |
 | 403 | `CHANNEL_FORBIDDEN` | 检查令牌渠道或管理权限，不循环刷新 |
 | 404 | `NOT_FOUND` | 接口或资源不存在，也可能资源不属于当前账号及渠道；不要据此判断其他人的资源是否存在 |
 | 405 | `METHOD_NOT_ALLOWED` | 核对请求方法 |
-| 409 | `USERNAME_EXISTS` | 注册用户名冲突 |
-| 409 | `CONFLICT` | 任务状态、唯一性或发布后修改等冲突；重新读取可查询的资源状态，不盲目重复写入 |
+| 409 | `USERNAME_EXISTS` | 注册或修改用户名冲突 |
+| 409 | `CONFLICT` | 已回复反馈不允许再次回复，或任务状态、唯一性及发布后修改冲突；不盲目重发 |
 | 422 | `INVALID_INPUT` | 参数、资料格式、文件或模型配置不符合约束；结合当前操作给出提示 |
 | 429 | `RATE_LIMITED` | 降低请求频率；响应提供 `Retry-After` 时按它等待 |
 | 500 | `INTERNAL_ERROR` | 显示通用失败，保留 `requestId` 供排查，不展示内部异常 |
@@ -188,15 +188,34 @@ Access 默认有效期为 7 天，Refresh 默认为 30 天，部署可分别调�
 
 登出提交当前最新 Refresh。成功后清除本地两个令牌、会话缓存和受保护页面状态，并停止任务查询。
 
-登出只撤销请求中的 Refresh，不撤销已经签发的 Access，也不影响其他独立登录的 Refresh。账号仍可用且渠道匹配时，旧 Access 可继续工作到过期，因此客户端必须主动丢弃它。管理权限撤销后，仍可独立撤销本人有效的管理 Refresh。
+普通登出只撤销请求中的 Refresh，不撤销已经签发的 Access，也不影响其他独立登录的 Refresh。账号仍可用、认证版本未变且渠道匹配时，旧 Access 可继续工作到过期，因此客户端必须主动丢弃它。管理权限撤销后，仍可独立撤销本人当前版本的管理 Refresh；凭据修改后的旧版本 Refresh 则一律返回 401。
 
 若凭证已无效或网络失败，客户端仍应允许清理本地会话，但不能显示为「已确认服务端撤销」。
+
+### 3.4 修改密码与登录用户名
+
+仅五个普通渠道开放本人维护；账号凭据跨渠道共用，归属始终使用不可变的 `userId`。
+
+| 方法与路径 | 请求 JSON | 成功状态与 data |
+|---|---|---|
+| `POST /api/v1/{channel}/users/me/password` | `currentPassword`、`newPassword` | 200；`null` |
+| `PATCH /api/v1/{channel}/users/me/username` | `currentPassword`、`username` | 200；`{userId, username}` |
+
+两者均要求当前渠道 Access，拒绝额外字段和客户端指定用户。当前密码错误返回 `401 / INVALID_CREDENTIALS`；弱密码、与原密码相同、新用户名不符合注册规则返回 `422 / INVALID_INPUT`，重名返回 `409 / USERNAME_EXISTS`，失败不改变凭据或版本。新用户名沿用注册规范化；规范化后与当前同名时成功但不修改账号和登录态。
+
+修改密码或实际改名成功后，所有设备、所有渠道（含 manager）的旧 Access 和 Refresh 立即失效，发起请求的当前登录也在其中。成功响应不自动签发新令牌；前端清除全部该账号会话和图片缓存，再用新凭据登录。不要因收到成功后出现 401 而循环刷新。普通登出不具有这个全部登录撤销效果。
+
+旧用户名立即释放，可被另一账号注册；新账号具有独立 `userId`，不是原账号的别名。不要按用户名缓存资料或判断数据归属。
+
+改密与改名共享按用户 ID 计数的 Redis 固定窗口预算，默认 300 秒最多 5 次当前密码校验尝试，成功和失败都消耗，切换渠道或接口不能绕过。超限返回 `429 / RATE_LIMITED`；Redis 故障返回安全 500，不放行修改。网络超时不代表修改未发生，勿自动重复提交。
+
+新令牌要求非负整数 `authVersion`，缺失、非法或旧版本均返回 `401 / INVALID_TOKEN`，存量旧格式登录需重新登录；客户端不自行修改或伪造该声明。
 
 ## 4. 用户信息与健康资料
 
 ### 4.1 查询本人账号
 
-`GET /api/v1/{channel}/users/me` 需要与路径匹配的普通渠道 Access。成功返回 200，data 为 `userId`、`username`，不包含手机号、管理权限或完整健康资料。
+`GET /api/v1/{channel}/users/me` 需要与路径匹配的普通渠道 Access。成功返回 200，data 为 `userId`、`username`、`avatarUrl`；无头像时 `avatarUrl` 为 `null`，有头像时为当前渠道受保护的相对接口路径。不包含手机号、管理权限或完整健康资料；注册响应仍只含 `userId`、`username`。
 
 ### 4.2 读取和部分更新资料
 
@@ -236,6 +255,29 @@ PATCH 请求示例：
 `historyJson` 按键合并，当前可写键仅 `isDiabetic`、`isHypertensive`：`true` 表示是，`false` 表示明确否，键值 `null` 删除该键。整个 `historyJson` 为 `null` 时清空对象，空对象不表示清空。未知病史键不能通过 PATCH 新增；响应可能保留既有扩展内容，读取时不要递归改名或假定所有键都可写。
 
 例如上述请求会明确记录「无糖尿病」，删除高血压回答；没有提交的病史文字保持原值。「未知」与「否」不能在界面上合并成同一个布尔值。
+
+### 4.3 私有头像
+
+| 方法与路径 | 请求 | 成功结果 |
+|---|---|---|
+| `PUT /api/v1/{channel}/users/me/avatar` | multipart，单个 `file` | 200；data 为 `{avatarUrl}` |
+| `GET /api/v1/{channel}/users/me/avatar` | 当前渠道 Bearer | 200；`image/jpeg` 图片字节，不是 JSON |
+| `DELETE /api/v1/{channel}/users/me/avatar` | 当前渠道 Bearer | 200；data 为 `null`，重复删除也成功 |
+
+头像跨普通渠道共用，不属于健康资料，不进入任务快照。不接受额外用户字段，manager 没有本人头像入口，也没有读取任意用户头像的权限。支持实际内容为 JPEG、PNG、WebP 的静态单帧图片，默认最大 5 MiB、1600 万像素；服务端按 EXIF 方向校正、去元数据、透明区域合成白底，并等比例缩至最长边不超过 512 的 RGB JPEG。非法、损坏、动画和超限图片返回 `422 / INVALID_INPUT`，原头像不变。
+
+头像 GET 必须携带认证头；不要直接把受保护地址作为无认证 `<img src>`，也不要把令牌放入 URL。浏览器读取示例：
+
+```js
+const response = await fetch(avatarUrl, {
+  headers: { Authorization: `Bearer ${accessToken}` },
+});
+if (!response.ok) throw new Error(`HTTP ${response.status}`);
+const objectUrl = URL.createObjectURL(await response.blob());
+// 将 objectUrl 交给图片控件；替换头像、退出登录或组件销毁时调用 URL.revokeObjectURL。
+```
+
+成功图片带 `Cache-Control: private, no-store` 与 `X-Content-Type-Options: nosniff`。无头像或实际文件缺失返回统一 `404 / NOT_FOUND`；由前端展示默认头像，不把它当作公开图片链接。上传失败不破坏旧图；上传或删除提交后的旧文件清理失败不会把已经成功的主操作改为失败。
 
 ## 5. 用户端模型目录
 
@@ -1438,3 +1480,31 @@ uv run --locked --all-packages pytest --reuse-db --import-mode=importlib \
 ```
 
 结果为 590 passed（76.30 秒）。修正文件 Ruff 检查通过，迁移漂移检查无变化，代码和测试无旧模块引用。算法 key、成功结果、API 字段及现有模型 ID／发布版本均未改变，未重新发布模型；真机联调 6.4 仍未完成。
+
+## 11. 用户反馈与官方回复
+
+普通接口均需要对应渠道 Access。反馈只在提交渠道可见，与跨渠道共享的账号和头像不同。
+
+| 方法与路径 | 请求或查询 | 成功结果 |
+|---|---|---|
+| `POST /api/v1/{channel}/feedbacks` | `category`、`content`，可选 `contact`、`appVersion` | 201；反馈详情 |
+| `GET /api/v1/{channel}/feedbacks` | `offset=0`、`limit=20` | 200；`{items,total,offset,limit}` |
+| `GET /api/v1/{channel}/feedbacks/{feedbackId}` | 正整数 ID | 200；反馈详情 |
+| `GET /api/v1/manager/feedbacks` | 同上分页；可选普通提交渠道 `channel` | 200；管理反馈分页 |
+| `GET /api/v1/manager/feedbacks/{feedbackId}` | 正整数 ID | 200；管理详情，额外含提交者 `userId` |
+| `POST /api/v1/manager/feedbacks/{feedbackId}/reply` | `content` | 201；`{content,repliedAt}` |
+
+提交示例：
+
+```json
+{"category":"suggestion","content":"希望增加测量说明","contact":null,"appVersion":"1.0.0"}
+```
+
+`category` 仅为 `problem`、`suggestion`、`other`；正文去首尾空白后 1～2000 字，联系方式最多 200 字、应用版本最多 64 字，可选字段省略或空白归一为 `null`。自报联系方式不是已验证身份。额外字段（如 `userId`、`reply`、时间、附件）均拒绝为 422。不提供截图、工单状态或聊天。
+
+普通详情和列表项均为 `feedbackId`、`category`、`content`、`contact`、`appVersion`、`channel`、北京时间 `createdAt`，以及 `reply`。尚无回复时 `reply: null`；已有回复时仅为单个 `{content,repliedAt}` 对象，不是数组，不含管理账号或权限信息。
+
+分页 `offset >= 0`，`1 <= limit <= 100`，按创建时间、ID 稳定倒序，超末页返回空 `items`。其他账号或其他提交渠道的详情统一 `404 / NOT_FOUND`；用错渠道令牌则 `403 / CHANNEL_FORBIDDEN`，非法分页或来源过滤为 `422 / INVALID_INPUT`。管理查询与回复逐请求检查当前管理权限，普通令牌和已撤权 manager 不能调用。
+
+每条反馈只允许一条官方回复，正文去首尾空白后 1～2000 字，回复人和时间由服务端确定。再次回复（即使文字相同）或并发败方返回 `409 / CONFLICT`，不会覆盖原回复；不提供编辑、删除、第二条回复或用户追问。网络超时后先查询详情确认是否已回复，不盲目重发。失败示例的 `data` 为 `null`，使用统一错误码与 `requestId`；不要向日志、埋点或问题报告复制正文、联系方式、官方回复、令牌或图片内容。
+

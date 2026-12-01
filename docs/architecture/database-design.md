@@ -32,7 +32,7 @@ erDiagram
 
 ## 通用抽象审计模型
 
-`AuditModel` 是 Django 的抽象模型（`abstract = True`），自身不建物理表，也不定义主键，以便 `health_profile` 继续使用共享主键。本文的 12 张 `health_*` 业务表均继承它，因此每张物理表都包含以下列；ER 图不将抽象模型画作实体。
+`AuditModel` 是 Django 的抽象模型（`abstract = True`），自身不建物理表，也不定义主键，以便 `health_profile` 继续使用共享主键。本文的 13 张 `health_*` 业务表均继承它，因此每张物理表都包含以下列；ER 图不将抽象模型画作实体。
 
 | 字段名 | 字段名称 | 字段类型 | 备注说明 |
 |---|---|---|---|
@@ -52,12 +52,34 @@ erDiagram
 | 字段名 | 字段名称 | 字段类型 | 备注说明 |
 |---|---|---|---|
 | `id` | 用户 ID | `BIGINT` | 自增主键。 |
-| `username` | 用户名 | `VARCHAR(150)` | 非空，唯一。 |
+| `username` | 登录用户名 | `VARCHAR(150)` | 非空，全局唯一；改名释放旧值，不保留历史占用或别名。 |
 | `password` | 密码哈希 | `VARCHAR(128)` | 非空；使用 Django 密码哈希，不存明文。 |
+| `auth_version` | 认证版本 | `BIGINT` | 非空，默认 0，检查非负；实际改密或改名同事务递增，所有渠道旧令牌失效。 |
+| `avatar_storage_key` | 私有头像键 | `VARCHAR(255)` | 可空；服务端生成 `<user_id>/<UUID>.jpg`，不保存公开 URL 或原文件名，不属于健康资料。 |
+| `registration_channel_id` | 首次注册来源 | `BIGINT` | 可空，外键 → `health_channel.id`，`PROTECT`；历史未知来源不推断，改名不改变来源。 |
 | `phone` | 手机号 | `VARCHAR(32)` | 可空；规范化后唯一，逻辑删除不释放。 |
 | `is_active` | 账号可用状态 | `BOOLEAN` | 非空；逻辑删除时设为 `FALSE`。 |
 | `is_staff` | 管理权限标记 | `BOOLEAN` | 非空；`manager` 渠道仍须校验管理权限。 |
 | `deleted_at` | 逻辑删除时间 | `TIMESTAMPTZ` | 可空；保留用户和历史任务。 |
+
+### `health_feedback`
+
+文字反馈归属提交用户和提交渠道，不按用户名识别，没有处理状态，也没有聊天消息集合。
+
+| 字段名 | 字段名称 | 字段类型 | 备注说明 |
+|---|---|---|---|
+| `id` | 反馈 ID | `BIGINT` | 自增主键。 |
+| `user_id` | 提交用户 | `BIGINT` | 非空，外键 → `health_user.id`，`PROTECT`。 |
+| `channel_id` | 提交渠道 | `BIGINT` | 非空，外键 → `health_channel.id`，`PROTECT`；由鉴权后的普通渠道路径确定。 |
+| `category` | 类别 | `VARCHAR(16)` | 非空；数据库检查仅允许 `problem`、`suggestion`、`other`。 |
+| `content` | 反馈正文 | `TEXT` | 非空；应用规范化首尾空白并限制 1～2000 字。 |
+| `contact` | 自报联系方式 | `VARCHAR(200)` | 可空；空白归一为 `NULL`，不表示身份已验证。 |
+| `app_version` | 应用版本 | `VARCHAR(64)` | 可空；空白归一为 `NULL`。 |
+| `reply_content` | 单次官方回复 | `TEXT` | 可空；非空时须有非空白内容，应用限制 1～2000 字。 |
+| `replied_by_id` | 回复管理用户 | `BIGINT` | 可空，外键 → `health_user.id`，`PROTECT`；仅内部追溯，不向普通用户公开。 |
+| `replied_at` | 回复时间 | `TIMESTAMPTZ` | 可空；服务端确定。 |
+
+数据库要求回复正文、回复人、回复时间全部为空或全部非空，并拒绝非空的空白回复。应用在反馈行锁内一次性写入三个字段，重复回复冲突，不提供回复编辑、删除或追问。用户查询按 `(user_id, channel_id)` 隔离；使用用户／渠道／创建时间／ID 及管理倒序查询索引，分页按 `created_at DESC, id DESC`。
 
 ### `health_profile`
 
@@ -239,6 +261,6 @@ erDiagram
 
 ## 尚未纳入本模型的事项
 
-- 结构化病史后续可增加的业务键、各模型所需文件和资料的输入契约归属、各模型具体输出校验规则及较大结果的存储方式，以及反馈、移动 App 发布版本等附属表，需按业务契约另定。
+- 结构化病史后续可增加的业务键、各模型所需文件和资料的输入契约归属、各模型具体输出校验规则及较大结果的存储方式，以及移动 App 发布版本等附属表，需按业务契约另定。
 - 双 Token 所需的黑名单等数据结构取决于最终选用并验证兼容性的认证库，不预先设计平行的 Session 或自建令牌表。
 - 本阶段不增加草稿过期字段或事务 Outbox；数据库提交与 Redis 发布之间的可靠投递、失败重试和 `RUNNING` 恢复仍按[后端架构设计](backend-architecture.md)留待单独设计。
