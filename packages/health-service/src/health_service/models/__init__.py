@@ -8,12 +8,14 @@ from .catalog import (
     ModelVersion,
     ModelVersionMetric,
 )
+from .feedbacks import Feedback
 from .profiles import Profile
 from .tasks import Task, TaskInputFile, TaskMetric
 
 __all__ = [
     "Channel",
     "ChannelModelSelection",
+    "Feedback",
     "MetricDefinition",
     "Model",
     "ModelArtifact",

@@ -10,12 +10,21 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
 from django.conf import settings
-from django.test import AsyncClient, override_settings
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import AsyncClient, Client, override_settings
+from django.test.client import BOUNDARY, MULTIPART_CONTENT, encode_multipart
 from health_service.api.structured_logging import ConsoleApiFormatter
+from health_service.infrastructure.auth.tokens import issue_token_pair
+from PIL import Image
 
+from tests.integration.account_settings_support import NEW_PASSWORD
 from tests.log_records import parse_console_records as _parse_console_records
+
+pytest_plugins = ["tests.integration.account_settings_support"]
 
 
 @contextmanager
@@ -385,3 +394,78 @@ def test_api_and_application_logs_are_routed_without_duplicates(capsys, tmp_path
                 "VALID-APPLICATION-FORWARDED-IP-SENTINEL",
             ):
                 assert sentinel not in output
+
+
+@pytest.mark.django_db(transaction=True)
+def test_account_settings_endpoints_do_not_log_sensitive_content(account_user, capsys, tmp_path, settings):
+    """真实新接口及其失败日志不记录反馈、回复、图片、联系方式或密码。"""
+    settings.AVATAR_ROOT = tmp_path / "avatars"
+    ordinary = issue_token_pair(account_user, "android-cn")
+    manager = issue_token_pair(account_user, "manager")
+    client = Client(HTTP_AUTHORIZATION=f"Bearer {ordinary.access_token}")
+    admin = Client(HTTP_AUTHORIZATION=f"Bearer {manager.access_token}")
+    content = "FEEDBACK-PRIVATE-SENTINEL"
+    contact = "CONTACT-PRIVATE-SENTINEL"
+    reply_content = "OFFICIAL-REPLY-PRIVATE-SENTINEL"
+    password = "CURRENT-PASSWORD-PRIVATE-SENTINEL"
+    picture = b"IMAGE-BYTES-PRIVATE-SENTINEL"
+    with _isolated_file_logging(tmp_path / "sensitive-logs") as log_dir:
+        capsys.readouterr()
+        created = client.post(
+            "/api/v1/android-cn/feedbacks",
+            {"category": "problem", "content": content, "contact": contact},
+            content_type="application/json",
+        )
+        assert created.status_code == 201
+        feedback_id = created.json()["data"]["feedbackId"]
+        path = f"/api/v1/manager/feedbacks/{feedback_id}/reply"
+        with patch(
+            "health_service.infrastructure.persistence.feedbacks.save_reply",
+            side_effect=RuntimeError(reply_content),
+        ):
+            failed_reply = admin.post(path, {"content": reply_content}, content_type="application/json")
+        replied = admin.post(path, {"content": reply_content}, content_type="application/json")
+        assert replied.status_code == 201
+        read = client.get(f"/api/v1/android-cn/feedbacks/{feedback_id}")
+        assert read.status_code == 200
+        assert read.json()["data"]["reply"]["content"] == reply_content
+        assert set(read.json()["data"]["reply"]) == {"content", "repliedAt"}
+        assert not {"status", "userId", "repliedBy"} & read.json()["data"].keys()
+        invalid_feedback = client.post(
+            "/api/v1/android-cn/feedbacks", {"category": "problem", "content": content, "userId": 1},
+            content_type="application/json",
+        )
+        duplicate_reply = admin.post(path, {"content": reply_content}, content_type="application/json")
+        bad_image = client.put(
+            "/api/v1/android-cn/users/me/avatar",
+            encode_multipart(BOUNDARY, {"file": SimpleUploadedFile("avatar.jpg", picture, "image/jpeg")}),
+            content_type=MULTIPART_CONTENT,
+        )
+        image = io.BytesIO()
+        Image.new("RGB", (5, 5), "red").save(image, "PNG")
+        uploaded = client.put(
+            "/api/v1/android-cn/users/me/avatar",
+            encode_multipart(BOUNDARY, {"file": SimpleUploadedFile("avatar.png", image.getvalue(), "image/png")}),
+            content_type=MULTIPART_CONTENT,
+        )
+        assert uploaded.status_code == 200
+        invalid_password = client.post(
+            "/api/v1/android-cn/users/me/password",
+            {"currentPassword": password, "newPassword": NEW_PASSWORD},
+            content_type="application/json",
+        )
+        failures = [failed_reply, invalid_feedback, duplicate_reply, bad_image, invalid_password]
+        assert [response.status_code for response in failures] == [500, 422, 409, 422, 401]
+        for response in failures:
+            body = response.json()
+            assert set(body) == {"code", "message", "data", "requestId"}
+            assert body["data"] is None
+            assert body["requestId"] == response["X-Request-ID"]
+        output = capsys.readouterr().out
+        all_logs = output + (log_dir / "server.log").read_text() + (log_dir / "application.log").read_text()
+        for sentinel in (
+            content, contact, reply_content, password, NEW_PASSWORD,
+            picture.decode(), ordinary.access_token, ordinary.refresh_token,
+            manager.access_token, manager.refresh_token,
+        ):
+            assert sentinel not in all_logs
