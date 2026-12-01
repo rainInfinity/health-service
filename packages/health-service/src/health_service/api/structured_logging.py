@@ -76,6 +76,10 @@ def _structured_entry(record: logging.LogRecord) -> dict[str, Any]:
         "level": record.levelname,
         "event": stable_event,
     }
+    if record.name == "health_service.application.avatars" and stable_event == "avatar.cleanup_failed":
+        user_id = getattr(record, "userId", None)
+        if type(user_id) is int and 0 < user_id < (1 << 63):
+            entry["userId"] = user_id
     for field in fields:
         value = getattr(record, field, None)
         if value is not None:

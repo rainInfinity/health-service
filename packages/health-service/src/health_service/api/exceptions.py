@@ -1,3 +1,5 @@
+"""将应用与基础设施异常映射为不包含敏感信息的稳定响应。"""
+
 from __future__ import annotations
 
 from enum import StrEnum
@@ -12,6 +14,7 @@ from ninja.errors import ValidationError as NinjaValidationError
 from ninja_extra import NinjaExtraAPI
 from ninja_extra import exceptions as ninja_extra_exceptions
 
+from health_service.application.avatar_exceptions import AvatarInputInvalid, AvatarNotFound
 from health_service.application.catalog_exceptions import (
     CatalogConfigurationInvalid,
     CatalogConflict,
@@ -23,6 +26,7 @@ from health_service.application.task_exceptions import (
     TaskInputInvalid,
     TaskNotFound,
 )
+from health_service.infrastructure.auth.account_changes import AccountChangeRateLimited
 
 from .request_context import require_request_context, update_request_metadata
 from .responses import error_response
@@ -93,6 +97,9 @@ def register_exception_handlers(api: NinjaExtraAPI) -> None:
     api.add_exception_handler(ApiError, _handle_business_error)
     api.add_exception_handler(NinjaValidationError, _handle_validation_error)
     api.add_exception_handler(DjangoValidationError, _handle_validation_error)
+    api.add_exception_handler(AccountChangeRateLimited, _handle_account_change_limit)
+    api.add_exception_handler(AvatarInputInvalid, _handle_validation_error)
+    api.add_exception_handler(AvatarNotFound, _handle_not_found)
     api.add_exception_handler(PermissionDenied, _handle_permission_denied)
     api.add_exception_handler(Http404, _handle_not_found)
     api.add_exception_handler(CatalogNotFound, _handle_catalog_not_found)
@@ -131,7 +138,7 @@ def _handle_permission_denied(
     return error_for_code(request, ApiErrorCode.CHANNEL_FORBIDDEN)
 
 
-def _handle_not_found(request: HttpRequest, exception: Http404) -> HttpResponse:
+def _handle_not_found(request: HttpRequest, exception: Http404 | AvatarNotFound) -> HttpResponse:
     return error_for_code(request, ApiErrorCode.NOT_FOUND)
 
 
@@ -218,3 +225,10 @@ def _handle_unexpected_exception(
     context.error_code = ApiErrorCode.INTERNAL_ERROR.value
     log_unexpected_exception(context, exception)
     return error_for_code(request, ApiErrorCode.INTERNAL_ERROR)
+
+
+def _handle_account_change_limit(
+    request: HttpRequest, exception: AccountChangeRateLimited
+) -> HttpResponse:
+    """将共享密码尝试额度耗尽映射为稳定的限流响应。"""
+    return error_for_code(request, ApiErrorCode.RATE_LIMITED)

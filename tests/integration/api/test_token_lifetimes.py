@@ -84,6 +84,7 @@ def _stage(tmp_path, data, *, access_seconds, refresh_seconds):
         "LOG_DIR": str(tmp_path / uuid4().hex),
         "TASK_DATA_ROOT": str(tmp_path / "tasks"),
         "MODEL_ARTIFACT_ROOT": str(tmp_path / "models"),
+        "AVATAR_ROOT": str(tmp_path / "avatars"),
         "JWT_ACCESS_TOKEN_LIFETIME_SECONDS": str(access_seconds),
         "JWT_REFRESH_TOKEN_LIFETIME_SECONDS": str(refresh_seconds),
     }
@@ -143,6 +144,8 @@ def test_login_and_rotation_use_configured_lifetimes_after_restart(tmp_path, cha
             assert type(claims["exp"]) is int and type(claims["iat"]) is int
             assert claims["exp"] - claims["iat"] == duration
             assert claims["channel"] == channel
+            assert type(claims["authVersion"]) is int
+            assert claims["authVersion"] == user.auth_version
     replayed = _stage(
         tmp_path,
         {**data, "action": "refresh", "refresh": pair["refreshToken"]},

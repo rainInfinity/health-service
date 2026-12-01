@@ -23,3 +23,21 @@ class RefreshTokenRequest(Schema):
         min_length=1,
         description="用于签发同一渠道新令牌的一次性凭证",
     )
+
+
+class PasswordChangeRequest(Schema):
+    """接受本人修改密码所需的当前密码和新密码。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(alias="currentPassword", min_length=1, description="当前密码")
+    new_password: str = Field(alias="newPassword", min_length=1, description="符合强度规则的新密码")
+
+
+class UsernameChangeRequest(Schema):
+    """接受本人修改登录用户名及验证当前密码。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=150, description="全局唯一的新登录用户名")
+    current_password: str = Field(alias="currentPassword", min_length=1, description="当前密码")

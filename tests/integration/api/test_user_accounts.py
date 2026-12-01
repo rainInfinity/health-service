@@ -34,6 +34,7 @@ def test_my_account_requires_active_access_token_for_the_same_channel():
     )
     expired_token = AccessToken.for_user(user)
     expired_token["channel"] = "android-cn"
+    expired_token["authVersion"] = user.auth_version
     expired_token.set_exp(lifetime=timedelta(seconds=-1))
 
     async def send_requests():
@@ -86,6 +87,7 @@ def test_my_account_requires_active_access_token_for_the_same_channel():
     assert valid.json()["data"] == {
         "userId": user.pk,
         "username": "my-account-access-user",
+        "avatarUrl": None,
     }
     assert valid.json()["requestId"] == valid["X-Request-ID"]
 
@@ -307,6 +309,9 @@ def test_password_login_issues_channel_bound_tokens_for_one_account():
     assert android_access["user_id"] == wxapp_access["user_id"]
     assert android_access["channel"] == android_refresh["channel"] == "android-cn"
     assert wxapp_access["channel"] == wxapp_refresh["channel"] == "wxapp"
+    for token in (android_access, wxapp_access, android_refresh, wxapp_refresh):
+        assert type(token["authVersion"]) is int
+        assert token["authVersion"] == 0
     assert android_pair["accessToken"] != wxapp_pair["accessToken"]
     assert android_pair["refreshToken"] != wxapp_pair["refreshToken"]
     assert get_user_model().objects.filter(username=username).count() == 1
@@ -635,6 +640,7 @@ def test_logout_uses_refresh_without_access_and_preserves_other_channel_tokens()
     ios_jti = RefreshToken(ios_pair.refresh_token)["jti"]
     expired_access = AccessToken.for_user(user)
     expired_access["channel"] = "android-cn"
+    expired_access["authVersion"] = user.auth_version
     expired_access.set_exp(lifetime=timedelta(seconds=-1))
 
     async def send_logout_and_follow_up_requests():
@@ -671,4 +677,5 @@ def test_logout_uses_refresh_without_access_and_preserves_other_channel_tokens()
     assert existing_access.json()["data"] == {
         "userId": user.pk,
         "username": "logout-refresh-user",
+        "avatarUrl": None,
     }

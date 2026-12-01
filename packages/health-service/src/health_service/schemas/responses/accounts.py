@@ -13,6 +13,12 @@ class UserPublicResponse(Schema):
     username: str = Field(description="全局唯一用户名")
 
 
+class MyAccountResponse(UserPublicResponse):
+    """仅本人查询增加当前渠道受保护头像地址，不改变注册响应。"""
+
+    avatar_url: str | None = Field(alias="avatarUrl", description="本人头像地址；无头像时为空")
+
+
 class TokenPairResponse(Schema):
     """返回当前渠道签发的 Access 与 Refresh。"""
 

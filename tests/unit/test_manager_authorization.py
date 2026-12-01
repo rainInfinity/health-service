@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 from health_service.api.exceptions import ApiError, ApiErrorCode
 from health_service.api.v1.common import require_manager_channel
+from health_service.infrastructure.auth.versions import require_account_version
+from ninja_jwt.exceptions import InvalidToken
 
 
 @pytest.mark.parametrize(
@@ -41,3 +43,11 @@ def test_manager_request_requires_matching_active_staff_access(
         with pytest.raises(ApiError) as error:
             require_manager_channel(request, request_channel)
         assert error.value.code is ApiErrorCode.CHANNEL_FORBIDDEN
+
+
+@pytest.mark.parametrize("version", [None, True, False, "0", -1, 1, 0.0])
+def test_manager_and_ordinary_tokens_require_exact_account_version(version):
+    """认证版本不允许缺失、类型宽松比较或旧值绕过统一校验。"""
+    user = SimpleNamespace(auth_version=0, is_active=True, deleted_at=None)
+    with pytest.raises(InvalidToken):
+        require_account_version(user, version)

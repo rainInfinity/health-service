@@ -38,6 +38,11 @@ print(json.dumps({
     "log_dir": str(settings.LOG_DIR),
     "task_data_root": str(settings.TASK_DATA_ROOT),
     "model_artifact_root": str(settings.MODEL_ARTIFACT_ROOT),
+    "avatar_root": str(settings.AVATAR_ROOT),
+    "avatar_max_upload_bytes": settings.AVATAR_MAX_UPLOAD_BYTES,
+    "avatar_max_pixels": settings.AVATAR_MAX_PIXELS,
+    "account_change_attempt_limit": settings.ACCOUNT_CHANGE_ATTEMPT_LIMIT,
+    "account_change_attempt_window_seconds": settings.ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS,
     "max_upload_bytes": settings.MAX_UPLOAD_BYTES,
     "redis_url": settings.REDIS_URL,
     "inference_stream": settings.INFERENCE_STREAM,
@@ -88,6 +93,11 @@ def _run_settings(
             "JWT_REFRESH_TOKEN_LIFETIME_SECONDS",
             "TASK_DATA_ROOT",
             "MODEL_ARTIFACT_ROOT",
+            "AVATAR_ROOT",
+            "AVATAR_MAX_UPLOAD_BYTES",
+            "AVATAR_MAX_PIXELS",
+            "ACCOUNT_CHANGE_ATTEMPT_LIMIT",
+            "ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS",
             "MAX_UPLOAD_BYTES",
             "REDIS_URL",
             "INFERENCE_STREAM",
@@ -454,7 +464,7 @@ def test_invalid_token_lifetime_cannot_fall_back_to_file(tmp_path, name, value):
     assert f"{name} must be a positive integer" in process.stderr
 
 
-@pytest.mark.parametrize("name", ["TASK_DATA_ROOT", "MODEL_ARTIFACT_ROOT"])
+@pytest.mark.parametrize("name", ["TASK_DATA_ROOT", "MODEL_ARTIFACT_ROOT", "AVATAR_ROOT"])
 def test_storage_root_rejects_a_file_instead_of_a_directory(
     tmp_path: Path,
     name: str,
@@ -472,3 +482,42 @@ def test_storage_root_rejects_a_file_instead_of_a_directory(
 
     assert process.returncode != 0
     assert f"{name} must be a writable directory" in process.stderr
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AVATAR_MAX_UPLOAD_BYTES",
+        "AVATAR_MAX_PIXELS",
+        "ACCOUNT_CHANGE_ATTEMPT_LIMIT",
+        "ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS",
+    ],
+)
+@pytest.mark.parametrize("value", ["", "0", "-1", "1.5", "invalid"])
+def test_account_settings_reject_invalid_limits(tmp_path, name, value):
+    """显式非法头像或账号操作限制不能回退到文件或默认值。"""
+    root = _isolated_project(tmp_path)
+    (root / ".env").write_text(_dotenv_content({**_REQUIRED_SETTINGS, name: "100"}))
+    result = _run_settings(root, root, {name: value})
+    assert result.returncode != 0
+    assert f"{name} must be a positive integer" in result.stderr
+
+
+def test_avatar_root_and_account_limits_resolve_from_project(tmp_path):
+    """头像默认独立存储，目录解析及进程覆盖沿用项目配置约定。"""
+    root = _isolated_project(tmp_path)
+    defaults = _settings_output(_run_settings(root, root, _REQUIRED_SETTINGS))
+    assert defaults["avatar_root"] == str(root / "var/avatars")
+    assert (root / "var/avatars").is_dir()
+    assert defaults["avatar_max_upload_bytes"] == 5_242_880
+    assert defaults["avatar_max_pixels"] == 16_000_000
+    assert defaults["account_change_attempt_limit"] == 5
+    assert defaults["account_change_attempt_window_seconds"] == 300
+    values = {**_REQUIRED_SETTINGS, "AVATAR_ROOT": "private/pictures"}
+    (root / ".env").write_text(_dotenv_content(values))
+    configured = _settings_output(_run_settings(root, tmp_path))
+    assert configured["avatar_root"] == str(root / "private/pictures")
+    assert (root / "private/pictures").is_dir()
+    rejected = _run_settings(root, root, {"AVATAR_ROOT": ""})
+    assert rejected.returncode != 0
+    assert "AVATAR_ROOT must not be empty" in rejected.stderr

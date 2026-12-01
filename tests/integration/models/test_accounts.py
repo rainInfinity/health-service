@@ -1,3 +1,5 @@
+"""验证全局账号约束及新增字段对历史身份数据的兼容迁移。"""
+
 import pytest
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
@@ -74,3 +76,52 @@ def test_audit_timestamps_and_optional_actor_snapshot():
     assert user.created_at == created_at
     assert user.updated_by == "user:42"
     assert user.updated_at >= user.created_at
+
+
+@pytest.mark.django_db
+def test_auth_version_is_nonnegative_and_avatar_is_optional():
+    """数据库拒绝负认证版本，新增账号默认没有头像。"""
+    user = get_user_model().objects.create_user(username="version-default", password="secret")
+    assert user.auth_version == 0
+    assert user.avatar_storage_key is None
+    with pytest.raises(IntegrityError), transaction.atomic():
+        get_user_model().objects.filter(pk=user.pk).update(auth_version=-1)
+    user.refresh_from_db()
+    assert user.auth_version == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_account_settings_migration_preserves_legacy_identity():
+    """迁移保留历史账号主键、凭据和来源，且不臆造头像或认证版本。"""
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    previous = ("health_service", "0012_task_face_measurement")
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    try:
+        executor.migrate([previous])
+        old_apps = executor.loader.project_state([previous]).apps
+        now = timezone.now()
+        channel = old_apps.get_model("health_service", "Channel").objects.create(
+            label="wxapp", created_at=now, updated_at=now
+        )
+        old = old_apps.get_model("health_service", "User").objects.create(
+            username="settings-legacy",
+            password="legacy-hash-retained",
+            registration_channel_id=channel.pk,
+            created_at=now,
+            updated_at=now,
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(latest)
+        migrated = executor.loader.project_state(latest).apps.get_model(
+            "health_service", "User"
+        ).objects.get(pk=old.pk)
+        assert migrated.username == old.username
+        assert migrated.password == old.password
+        assert migrated.registration_channel_id == channel.pk
+        assert migrated.auth_version == 0
+        assert migrated.avatar_storage_key is None
+    finally:
+        MigrationExecutor(connection).migrate(latest)

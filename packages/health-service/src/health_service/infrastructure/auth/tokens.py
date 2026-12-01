@@ -5,12 +5,13 @@ from dataclasses import dataclass
 from django.contrib.auth import get_user_model
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.db import transaction
-from ninja_jwt.exceptions import TokenError
+from ninja_jwt.exceptions import InvalidToken, TokenError
 from ninja_jwt.settings import api_settings
 from ninja_jwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from ninja_jwt.tokens import RefreshToken
 
 from health_service.domain.channels import ChannelLabel
+from health_service.infrastructure.auth.versions import require_account_version
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,7 @@ def issue_token_pair(user: AbstractBaseUser, channel: str) -> IssuedTokenPair:
     """创建同一账号和渠道绑定的一对 JWT。"""
     refresh = RefreshToken.for_user(user)
     refresh["channel"] = channel
+    refresh["authVersion"] = user.auth_version
     OutstandingToken.objects.filter(jti=refresh["jti"]).update(token=str(refresh))
 
     access = refresh.access_token
@@ -49,6 +51,7 @@ def _validated_refresh_token(raw_token: str) -> RefreshToken:
         user_id = refresh[api_settings.USER_ID_CLAIM]
         jti = refresh[api_settings.JTI_CLAIM]
         channel = refresh["channel"]
+        version = refresh["authVersion"]
     except (KeyError, TokenError, TypeError, ValueError) as error:
         raise InvalidRefreshTokenError from error
     if (
@@ -58,6 +61,8 @@ def _validated_refresh_token(raw_token: str) -> RefreshToken:
         or not jti
         or not isinstance(channel, str)
         or not channel
+        or type(version) is not int
+        or version < 0
     ):
         raise InvalidRefreshTokenError
     return refresh
@@ -84,8 +89,10 @@ def _lock_active_refresh_owner(
         user = user_model.objects.select_for_update().get(pk=outstanding.user_id)
     except user_model.DoesNotExist as error:
         raise InvalidRefreshTokenError from error
-    if not user.is_active:
-        raise InvalidRefreshTokenError
+    try:
+        require_account_version(user, refresh["authVersion"])
+    except InvalidToken as error:
+        raise InvalidRefreshTokenError from error
     if refresh["channel"] != channel:
         raise RefreshChannelMismatchError
     return user, outstanding

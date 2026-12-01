@@ -35,3 +35,15 @@ def _is_username_conflict(error: IntegrityError, user_model) -> bool:
     username_column = user_model._meta.get_field("username").column
     expected_name = f"{user_model._meta.db_table}_{username_column}_key"
     return constraint_name == expected_name
+
+
+def save_account_username(user, username: str) -> AccountSummary:
+    """保存规范化用户名，只将明确的用户名唯一冲突转为业务错误。"""
+    user.username = username
+    try:
+        user.save(update_fields={"username", "auth_version"})
+    except IntegrityError as error:
+        if _is_username_conflict(error, type(user)):
+            raise UsernameConflictError from error
+        raise
+    return AccountSummary(user_id=user.pk, username=user.username)
