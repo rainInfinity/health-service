@@ -20,6 +20,11 @@ from health_service.application.catalog_exceptions import (
     CatalogConflict,
     CatalogNotFound,
 )
+from health_service.application.release_exceptions import (
+    ReleaseConflict,
+    ReleaseInputInvalid,
+    ReleaseStorageUnavailable,
+)
 from health_service.application.task_exceptions import (
     InvalidTaskPagination,
     TaskConflict,
@@ -115,6 +120,12 @@ def register_exception_handlers(api: NinjaExtraAPI) -> None:
         InvalidTaskPagination,
         _handle_invalid_task_pagination,
     )
+    api.add_exception_handler(ReleaseInputInvalid, _handle_release_input_invalid)
+    api.add_exception_handler(ReleaseConflict, _handle_release_conflict)
+    api.add_exception_handler(
+        ReleaseStorageUnavailable,
+        _handle_release_storage_unavailable,
+    )
     api.add_exception_handler(HttpError, _handle_http_error)
     api.add_exception_handler(
         ninja_extra_exceptions.APIException, _handle_extra_api_exception
@@ -196,6 +207,30 @@ def _handle_invalid_task_pagination(
 ) -> HttpResponse:
     """将越界任务分页映射为统一 422 响应。"""
     return error_for_code(request, ApiErrorCode.INVALID_INPUT)
+
+
+def _handle_release_input_invalid(
+    request: HttpRequest,
+    exception: ReleaseInputInvalid,
+) -> HttpResponse:
+    """将非法发布参数或文件内容映射为统一 422 响应。"""
+    return error_for_code(request, ApiErrorCode.INVALID_INPUT)
+
+
+def _handle_release_conflict(
+    request: HttpRequest,
+    exception: ReleaseConflict,
+) -> HttpResponse:
+    """将版本号、版本码或落盘文件冲突映射为统一 409 响应。"""
+    return error_for_code(request, ApiErrorCode.CONFLICT)
+
+
+def _handle_release_storage_unavailable(
+    request: HttpRequest,
+    exception: ReleaseStorageUnavailable,
+) -> HttpResponse:
+    """将发布存储未配置或不可用映射为统一 500 响应，不泄露路径或底层异常。"""
+    return error_for_code(request, ApiErrorCode.INTERNAL_ERROR)
 
 
 def _handle_http_error(request: HttpRequest, exception: HttpError) -> HttpResponse:
