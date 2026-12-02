@@ -93,6 +93,41 @@ Django 从项目根目录读取可选的 `.env`，不受启动时工作目录影
 | `AVATAR_MAX_UPLOAD_BYTES` | `5242880` | 上传字节上限，正整数；超限统一 422。 |
 | `AVATAR_MAX_PIXELS` | `16000000` | 解码前图片像素上限，正整数。 |
 
+### 官网静态部署与 Android 归档发布配置
+
+| 变量 | 默认值 | 约束与用途 |
+|---|---|---|
+| `WEBSITE_DEPLOY_ROOT` | 未设置（`.env.template` 默认 `var/website`） | 可选官网发布根目录，相对路径按项目根目录解析；未配置时允许服务与推理进程正常启动，调用官网部署接口返回 `500 INTERNAL_ERROR`。 |
+| `ANDROID_RELEASE_ROOT` | 未设置（`.env.template` 默认 `var/releases/android`） | 可选 Android 归档 APK 发布根目录，相对路径按项目根目录解析；未配置时上传返回 `500 INTERNAL_ERROR`，历史分页查询仍可用。 |
+| `WEBSITE_ZIP_MAX_BYTES` | `20971520` | 官网构建包 `.zip` 上传上限，正整数字节（默认 20 MiB）；非法值阻塞启动。 |
+| `ANDROID_APK_MAX_BYTES` | `209715200` | Android `.apk` 上传上限，正整数字节（默认 200 MiB）；非法值阻塞启动。 |
+
+后端仅负责校验、落盘及原子切换，不经 Django / Uvicorn 转发静态页面或 APK 下载，也不开启 CORS。为兼容同机与容器托管，官网 `current` 使用相对软链指向 `releases/<YYYYMMDD-HHMMSS>-<shortId>`，新建目录与静态文件显式设置 `0755` / `0644`。发布目录与系统临时目录需保留足够磁盘空间以容纳大体积上传的临时副本。
+
+#### 启动本机官网与 APK 静态托管容器
+
+本机（测试内网机）使用仓库内的 [deploy/nginx/website-static.conf](../../deploy/nginx/website-static.conf) 与固定镜像 `nginx:1.27-alpine` 启动只读静态托管容器（绑定 `127.0.0.1:8080`）：
+
+```sh
+mkdir -p var/website var/releases/android
+
+docker run --detach \
+  --name health-service-website-nginx \
+  --restart unless-stopped \
+  --publish 127.0.0.1:8080:8080 \
+  --mount type=bind,source="$(pwd)/var/website",target=/srv/xinmu/website,readonly \
+  --mount type=bind,source="$(pwd)/var/releases/android",target=/srv/xinmu/releases/android,readonly \
+  --mount type=bind,source="$(pwd)/deploy/nginx/website-static.conf",target=/etc/nginx/conf.d/default.conf,readonly \
+  nginx:1.27-alpine
+```
+
+校验容器内 Nginx 配置语法与运行状态：
+
+```sh
+docker exec health-service-website-nginx nginx -t
+docker ps --filter name=health-service-website-nginx
+```
+
 数值项显式空值、零、负数、小数或非整数均使启动失败；进程环境优先于 `.env`。API 进程需对头像目录有读写权限，多实例须共享头像目录和 Redis。不要将 `AVATAR_ROOT` 映射为静态目录或 CDN 公共源站；不要与任务、模型制品根目录重叠。上传文件和数据库引用不能跨系统原子提交：失败会回收本次未引用文件，提交后旧文件清理失败只记录安全事件。异常孤儿文件仅在独立头像目录内人工核实引用后处置，不扫描或删除健康数据，不提供自动清理器。
 
 升级先执行新增数据库迁移，再统一替换所有令牌签发和鉴权进程。新服务强制检查 `authVersion`，旧格式令牌需重新登录；禁止新旧认证进程混跑。改密或实际改名同事务保存凭据并递增版本，所有普通渠道和 manager 旧登录同时失效。若必须回滚到不检查版本的旧认证代码，必须同时轮换 JWT 签名密钥并停止旧签发／鉴权进程，防止旧凭据令牌复活；不要反向迁移删除已保存的反馈或头像数据。

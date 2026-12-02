@@ -69,3 +69,89 @@ Uvicorn 访问日志已关闭，Django 请求错误和数据库调试日志也�
 | 500 | `INTERNAL_ERROR` | 服务器内部错误 |
 
 错误文案来自固定映射，不回显提交值、令牌、任意异常文本、堆栈或 SQL；即使 `DEBUG=True`，API 客户端也只收到通用 500。Django 管理页、API 文档页及非 JSON 流／文件响应不使用此 JSON 包装。
+
+## 官网静态部署与 Android 归档发布运维
+
+管理端发布通过 `manager` 渠道接口触发：
+
+- `POST /api/v1/manager/website/deploy`：上传 `.zip` 官网静态构建包，校验根 `index.html`、路径安全、15 种静态白名单后缀及解压防线（总计 `<= 100 MiB`、`<= 2000` 文件）后解压至 `${WEBSITE_DEPLOY_ROOT}/releases/<timestamp>-<shortId>/`，以相对路径软链原子替换 `current`。
+- `POST /api/v1/manager/releases/android`：上传 `.apk` 及 `version`、`versionCode`、`sha256`、`packageId`、可选 `notes`，严格拒绝未知与重复字段；在 PostgreSQL 事务级咨询锁内保证 `version` 唯一与 `versionCode` 严格递增，以不可覆盖方式落位 `xinmu-<version>.apk` 后原子替换公开 `latest.json`。
+- `GET /api/v1/manager/releases/android`：按 `releaseId` 倒序分页查询历史发布记录，不依赖磁盘目录写入。
+
+### 手工回滚与历史目录清理
+
+历史官网版本目录默认保留在 `${WEBSITE_DEPLOY_ROOT}/releases/` 下，不自动删除。需要紧急回滚时，直接用相对目标原子替换 `current` 软链即可：
+
+```sh
+ln -sfn releases/<目标版本目录名> var/website/.current-rollback.tmp
+mv -Tf var/website/.current-rollback.tmp var/website/current
+```
+
+人工清理过旧的官网版本目录前，必须先通过 `readlink var/website/current` 确认当前线上版本，严禁删除 `current` 正在指向的目录。已落盘的 `xinmu-<version>.apk` 视为不可变归档，不得原地覆盖或随意删除。
+
+### 测试期 `frpc-desktop` 穿透与公网 Nginx 配置
+
+在内网测试机使用本机 Docker 容器 `health-service-website-nginx`（`127.0.0.1:8080`）托管官网与 APK 时，可通过 `frpc-desktop` 增加一条 TCP 隧道将静态站点暴露到公网服务器回环口：
+
+```toml
+[[proxies]]
+name = "xinmu-website-static"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8080
+remotePort = 18080
+```
+
+公网 Nginx 配置需区分 API 上传放宽与静态站点反代缓存：
+
+1. **API 站点（定向放宽管理发布上传限制）**：
+
+```nginx
+location ~ ^/api/v1/manager/(releases/android|website/deploy)$ {
+    client_max_body_size 210m;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_request_buffering off;
+    proxy_pass http://127.0.0.1:<API_FRPS_PORT>;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+2. **官网站点（反代 `127.0.0.1:18080` 并为不可变 APK 开启边缘缓存，避免重复消耗内网上行带宽）**：
+
+```nginx
+proxy_cache_path /var/cache/nginx/xinmu_apk levels=1:2 keys_zone=xinmu_apk:10m max_size=2g inactive=30d use_temp_path=off;
+
+server {
+    listen 80;
+    server_name _;
+
+    # 入口 HTML 与 latest.json 始终回源，不经公网缓存
+    location = /index.html {
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:18080;
+    }
+
+    location = /releases/android/latest.json {
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:18080;
+    }
+
+    # 不可变 APK 在公网 Nginx 缓存，后续下载直接命中边缘磁盘
+    location /releases/android/ {
+        proxy_cache xinmu_apk;
+        proxy_cache_valid 200 30d;
+        proxy_cache_use_stale error timeout updating;
+        proxy_pass http://127.0.0.1:18080;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:18080;
+    }
+}
+```
+
+生产环境同机部署时，直接由宿主机 Nginx 复用 [deploy/nginx/website-static.conf](../../deploy/nginx/website-static.conf) 中的 `location` 规则（按实际部署路径调整 `root` 与 `alias`），后端代码、相对 `apkUrl` 与 `latest.json` 结构无需任何改动即可从测试期 HTTP/IP 平滑切换到 HTTPS/域名。

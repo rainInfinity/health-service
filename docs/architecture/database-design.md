@@ -12,6 +12,9 @@
 erDiagram
     health_user ||--o| health_profile : 拥有
     health_user ||--o{ health_task : 提交
+    health_user ||--o{ health_feedback : 提交
+    health_user ||--o{ health_android_release : 发布
+    health_user ||--o{ health_website_deployment : 部署
     health_channel ||--o{ health_channel_model_selection : 配置
     health_model ||--o{ health_channel_model_selection : 配置
     health_model_version ||--o{ health_channel_model_selection : 当前版本
@@ -32,7 +35,7 @@ erDiagram
 
 ## 通用抽象审计模型
 
-`AuditModel` 是 Django 的抽象模型（`abstract = True`），自身不建物理表，也不定义主键，以便 `health_profile` 继续使用共享主键。本文的 13 张 `health_*` 业务表均继承它，因此每张物理表都包含以下列；ER 图不将抽象模型画作实体。
+`AuditModel` 是 Django 的抽象模型（`abstract = True`），自身不建物理表，也不定义主键，以便 `health_profile` 继续使用共享主键。本文的 15 张 `health_*` 业务表均继承它，因此每张物理表都包含以下列；ER 图不将抽象模型画作实体。
 
 | 字段名 | 字段名称 | 字段类型 | 备注说明 |
 |---|---|---|---|
@@ -209,6 +212,35 @@ erDiagram
 | `numeric_value` | 数值指标值 | `DOUBLE PRECISION` | 可空；与 `boolean_value` 恰好一个非空。 |
 | `boolean_value` | 布尔指标值 | `BOOLEAN` | 可空；仅投影成功结果中可查询的指标，与数值列恰好一个非空。 |
 
+### `health_android_release`
+
+记录管理端发布的 Android 原生归档 APK 元数据及发布者；公开下载由同机静态服务器直接读取落盘 APK 与 `latest.json`。
+
+| 字段名 | 字段名称 | 字段类型 | 备注说明 |
+|---|---|---|---|
+| `id` | 发布记录 ID | `BIGINT` | 自增主键；管理端历史列表按 `id DESC` 分页。 |
+| `version` | 版本号 | `VARCHAR(32)` | 非空，全局唯一；匹配 `^[0-9A-Za-z._-]{1,32}$`。 |
+| `version_code` | 版本码 | `INTEGER` | 非空，全局唯一且大于零；应用在事务级咨询锁内保证严格大于当前最大值。 |
+| `package_id` | Pushy 原生基准 ID | `BIGINT` | 非空且大于零。 |
+| `file_name` | 落盘文件名 | `VARCHAR(64)` | 非空，全局唯一；固定为 `xinmu-<version>.apk`。 |
+| `size_bytes` | 文件大小 | `BIGINT` | 非空且大于零，单位字节；以服务端流式实算值为准。 |
+| `sha256` | SHA-256 摘要 | `VARCHAR(64)` | 非空；数据库检查匹配 `^[0-9a-f]{64}$`。 |
+| `notes` | 更新日志 | `JSONB` | 非空，默认 `[]`；保存去除首尾空白并忽略空行后的字符串数组。 |
+| `released_at` | 发布时间 | `TIMESTAMPTZ` | 非空；服务端确定，对外格式化为北京时间。 |
+| `published_by_id` | 发布管理用户 | `BIGINT` | 非空，外键 → `health_user.id`，`PROTECT`；仅管理端接口返回，不写入公开 `latest.json`。 |
+
+### `health_website_deployment`
+
+记录管理端每次官网静态构建包部署的版本目录与审计信息；历史版本目录默认保留于磁盘便于手工回滚。
+
+| 字段名 | 字段名称 | 字段类型 | 备注说明 |
+|---|---|---|---|
+| `id` | 部署记录 ID | `BIGINT` | 自增主键。 |
+| `release_dir` | 版本目录名 | `VARCHAR(64)` | 非空且全局唯一；格式 `<YYYYMMDD-HHMMSS>-<shortId>`。 |
+| `file_count` | 有效文件数 | `INTEGER` | 非空且大于零；本次归档解压后的有效静态文件总数。 |
+| `deployed_at` | 部署时间 | `TIMESTAMPTZ` | 非空；服务端确定，对外格式化为北京时间。 |
+| `published_by_id` | 部署管理用户 | `BIGINT` | 非空，外键 → `health_user.id`，`PROTECT`。 |
+
 ### 唯一约束与查询索引
 
 - `health_user.phone` 的唯一约束包含逻辑删除的账号，不以 `deleted_at IS NULL` 为条件；允许未绑定手机号的用户记录采用 `NULL`。`health_channel.label`、`health_model.code`、`health_metric_definition.code` 及制品、文件存储键分别唯一。
@@ -222,6 +254,7 @@ erDiagram
 - 任务列表建议使用 `(user_id, created_at DESC)`；渠道切换时批量终止草稿建议使用 `(channel_id, model_version_id, status)`；判断某版本是否仍有已提交或执行中的任务建议使用 `(model_version_id, status)`。实际索引以查询量和执行计划验证后确定。
 - 数值指标的范围筛选和排序建议使用 `health_task_metric(metric_id, numeric_value, task_id)`；布尔指标索引按实际查询负载决定。已知 `metric_id` 时，可直接通过 `task_id` 关联任务做归属、渠道和时间过滤，无需让常用统计查询经过版本指标关联表。结果详情读取 `health_task.result_payload`；任务列表只选摘要字段，不默认读取完整结果或对任意 JSON 路径建立索引。
 - 采集属性迁移只添加可空列、检查约束及索引，不回填旧记录，不修改权威结果、指标投影或已发布版本。旧任务没有属性仍保持未知；应用回滚应保留新增列和已保存值，不自动反向迁移删除采集属性。
+- `health_android_release` 的 `version`、`version_code`、`file_name` 分别全局唯一，并通过检查约束强制 `version` 格式、`version_code > 0`、`package_id > 0`、`size_bytes > 0` 与 64 位小写 `sha256`；`health_website_deployment` 强制 `release_dir` 非空唯一与 `file_count > 0`。两表的并发写入通过 PostgreSQL 事务级咨询锁（`pg_advisory_xact_lock`）串行化，避免阻塞读查询。
 
 ## 写入与生命周期约束
 

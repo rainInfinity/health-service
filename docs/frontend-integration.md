@@ -18,7 +18,7 @@
 
 `{channel}`、`{task_id}`、`{model_id}` 等是需要替换的路径参数，不是字面字符串。ID 为服务端返回的整数，不能使用示例 ID 假定资源存在。
 
-导入 Apifox 时使用 OpenAPI JSON 地址。Swagger 当前分组为「账号认证」「用户端用户与资料」「用户端模型目录」「用户端推理任务与文件」「用户端健康记录」「管理端模型管理」。认证接口共用渠道参数，管理端登录时将 `channel` 设置为 `manager`。
+导入 Apifox 时使用 OpenAPI JSON 地址。Swagger 当前分组为「账号认证」「用户端用户与资料」「用户端模型目录」「用户端推理任务与文件」「用户端健康记录」「管理端模型管理」「用户反馈」「管理端发布」。认证接口共用渠道参数，管理端登录时将 `channel` 设置为 `manager`。
 
 ### 1.2 渠道与账号边界
 
@@ -101,7 +101,7 @@ JSON 业务响应统一为：
 
 ### 2.4 日期与数值
 
-业务时间 `createdAt`、`submittedAt`、`startedAt`、`finishedAt`、`uploadedAt`、`publishedAt` 均为北京时间 `Asia/Shanghai`，格式是 `YYYY-MM-DD HH:mm:ss`，无时区后缀和小数秒；未发生的时间为 `null`。`birthDate` 使用 `YYYY-MM-DD`。
+业务时间 `createdAt`、`submittedAt`、`startedAt`、`finishedAt`、`uploadedAt`、`publishedAt`、`repliedAt`、`deployedAt`、`releasedAt` 均为北京时间 `Asia/Shanghai`，格式是 `YYYY-MM-DD HH:mm:ss`，无时区后缀和小数秒；未发生的时间为 `null`。`birthDate` 使用 `YYYY-MM-DD`。
 
 前端建议直接按约定展示，或使用明确指定时区的日期库解析；不要直接用 `new Date(value)` 猜测这种时间字符串，也不要自动当作 UTC 再加八小时。需要转换为用户本地时间时，先明确按北京时间解释。任意算法结果中的时间字符串不受这个通用格式约定改写。
 
@@ -117,7 +117,7 @@ JSON 业务响应统一为：
 | 404 | `NOT_FOUND` | 接口或资源不存在，也可能资源不属于当前账号及渠道；不要据此判断其他人的资源是否存在 |
 | 405 | `METHOD_NOT_ALLOWED` | 核对请求方法 |
 | 409 | `USERNAME_EXISTS` | 注册或修改用户名冲突 |
-| 409 | `CONFLICT` | 已回复反馈不允许再次回复，或任务状态、唯一性及发布后修改冲突；不盲目重发 |
+| 409 | `CONFLICT` | 已回复反馈不允许再次回复，任务状态／唯一性／模型发布后修改冲突，或 Android 发布版本号重复／`versionCode` 未严格递增；不盲目重发 |
 | 422 | `INVALID_INPUT` | 参数、资料格式、文件或模型配置不符合约束；结合当前操作给出提示 |
 | 429 | `RATE_LIMITED` | 降低请求频率；响应提供 `Retry-After` 时按它等待 |
 | 500 | `INTERNAL_ERROR` | 显示通用失败，保留 `requestId` 供排查，不展示内部异常 |
@@ -1507,4 +1507,148 @@ uv run --locked --all-packages pytest --reuse-db --import-mode=importlib \
 分页 `offset >= 0`，`1 <= limit <= 100`，按创建时间、ID 稳定倒序，超末页返回空 `items`。其他账号或其他提交渠道的详情统一 `404 / NOT_FOUND`；用错渠道令牌则 `403 / CHANNEL_FORBIDDEN`，非法分页或来源过滤为 `422 / INVALID_INPUT`。管理查询与回复逐请求检查当前管理权限，普通令牌和已撤权 manager 不能调用。
 
 每条反馈只允许一条官方回复，正文去首尾空白后 1～2000 字，回复人和时间由服务端确定。再次回复（即使文字相同）或并发败方返回 `409 / CONFLICT`，不会覆盖原回复；不提供编辑、删除、第二条回复或用户追问。网络超时后先查询详情确认是否已回复，不盲目重发。失败示例的 `data` 为 `null`，使用统一错误码与 `requestId`；不要向日志、埋点或问题报告复制正文、联系方式、官方回复、令牌或图片内容。
+
+## 12. 官网静态部署与 Android 归档发布
+
+本节涵盖两类对接场景：
+
+1. **发布脚本／管理端**：使用 `manager` 渠道 Bearer Token 调用受保护 API，原子发布官网静态构建包、归档 Android 原生 APK 及查询发布历史。
+2. **官网前端与下载端**：直接从同源静态站点读取 `/releases/android/latest.json` 与相对路径 APK，不经 `/api/v1/` 转发，不引入 CORS。
+
+### 12.1 管理端发布接口
+
+以下接口均要求有效的 `manager` Access Token，并逐请求核验账号可用且具备管理权限。未认证返回 `401 / INVALID_TOKEN`，普通渠道令牌、伪造管理渠道令牌或已撤权管理账号返回 `403 / CHANNEL_FORBIDDEN`。
+
+| 方法与路径 | 请求类型与参数 | 成功状态与 data |
+|---|---|---|
+| `POST /api/v1/manager/website/deploy` | `multipart/form-data`：仅单个必填 `file`（`.zip`） | 201；`deploymentId`、`fileCount`、`deployedAt`、`publishedBy` |
+| `POST /api/v1/manager/releases/android` | `multipart/form-data`：必填 `file`（`.apk`）、`version`、`versionCode`、`sha256`、`packageId`；可选 `notes` | 201；完整发布记录对象 |
+| `GET /api/v1/manager/releases/android` | 查询参数：`offset`（默认 0，`>= 0`）、`limit`（默认 20，1–100） | 200；按 `releaseId` 倒序的 `{items, total, offset, limit}` |
+
+所有上传与查询接口均严格拒绝未知字段与重复字段（返回 `422 / INVALID_INPUT`）。当服务端未配置对应发布目录或目录不可读写时，上传接口返回 `500 / INTERNAL_ERROR` 且不写入半成品；历史查询接口不依赖发布目录，仍正常返回 200。
+
+### 12.2 官网静态构建包部署
+
+`POST /api/v1/manager/website/deploy` 仅接收单个 `file` 字段，文件后缀必须为 `.zip`（大小写不敏感）、非空且不超过上传上限（默认 20 MiB）。归档在解压前须通过全量安全校验：
+
+- 必须包含根目录 `index.html`（仅子目录存在不通过）。
+- 拒绝绝对路径、Windows 驱动器前缀、反斜杠、`..` 与 `.` 路径段、重复路径、符号链接及非普通文件。
+- 仅放行 15 种静态扩展名（大小写不敏感）：`.html`、`.css`、`.js`、`.svg`、`.png`、`.jpg`、`.jpeg`、`.webp`、`.ico`、`.json`、`.txt`、`.woff`、`.woff2`、`.webmanifest`、`.xml`。
+- 解压总字节数不超过 100 MiB（`104,857,600` 字节），有效文件数不超过 `2000`。
+
+成功响应 data 示例（HTTP 201）：
+
+```json
+{
+  "deploymentId": 12,
+  "fileCount": 48,
+  "deployedAt": "2026-12-01 19:40:52",
+  "publishedBy": {
+    "userId": 1,
+    "username": "release-admin"
+  }
+}
+```
+
+成功响应不暴露服务器内部目录路径。服务端将构建包解压至独立版本目录并原子替换 `current` 软链，历史版本目录默认保留；并发部署串行切换，最终线上版本与最新审计记录一致。
+
+### 12.3 Android 原生归档 APK 发布与历史查询
+
+`POST /api/v1/manager/releases/android` 字段约束如下：
+
+| 字段 | 必填 | 格式与业务约束 |
+|---|---|---|
+| `file` | 是 | `.apk` 后缀（大小写不敏感），非空且不超过上传上限（默认 200 MiB）；服务端流式落盘并核对实算 `sha256` |
+| `version` | 是 | 匹配 `^[0-9A-Za-z._-]{1,32}$`，全局唯一；正式落盘为 `xinmu-<version>.apk` |
+| `versionCode` | 是 | 匹配 `^[1-9][0-9]*$` 且 `<= 2147483647`（无前导零正整数），全局唯一且严格大于当前已发布最大值 |
+| `sha256` | 是 | 64 位小写十六进制；必须与服务端实算 APK 摘要一致 |
+| `packageId` | 是 | 匹配 `^[1-9][0-9]*$`（无前导零正整数），与 Pushy 原生基准保持一致 |
+| `notes` | 否 | 原文不超过 `10000` 字符；服务端按行拆分、去除首尾空白并丢弃空行，缺省为空数组 `[]` |
+
+- 格式非法、字段缺失／未知／重复、文件为空或超限、摘要不一致均返回 `422 / INVALID_INPUT`，临时文件会被立即清理。
+- 重复 `version` 或 `versionCode <= 当前最大值` 返回 `409 / CONFLICT`，绝不覆盖已有正式 APK 或历史 `latest.json`。
+- 多个并发发布请求由服务端串行提交；若更高 `versionCode` 先提交，低版本会收到 `409 / CONFLICT`。
+
+成功响应 data 示例（HTTP 201；`GET /api/v1/manager/releases/android` 中 `items` 单项结构与此完全一致）：
+
+```json
+{
+  "releaseId": 6,
+  "version": "1.0.5",
+  "versionCode": 6,
+  "sizeBytes": 54321098,
+  "sha256": "f5fb9b15362ee3c9a0dc98c38dbe6a01371db88bd8283f9bf57123e6f273c77d",
+  "packageId": 12345,
+  "apkUrl": "/releases/android/xinmu-1.0.5.apk",
+  "releasedAt": "2026-12-01 19:40:52",
+  "notes": [
+    "修复已知问题",
+    "优化心率测量体验"
+  ],
+  "publishedBy": {
+    "userId": 1,
+    "username": "release-admin"
+  }
+}
+```
+
+命令行脚本发布示例（先通过 `POST /api/v1/manager/auth/login` 获取 `MANAGER_ACCESS_TOKEN`）：
+
+```sh
+BASE_URL=https://test-backend.myhealthyclub.com
+MANAGER_ACCESS_TOKEN='manager 渠道登录返回的 data.accessToken'
+
+# 1. 部署官网静态构建包
+curl --fail-with-body --request POST "$BASE_URL/api/v1/manager/website/deploy" \
+  --header "Authorization: Bearer $MANAGER_ACCESS_TOKEN" \
+  --form "file=@./dist.zip"
+
+# 2. 发布 Android 原生归档 APK
+APK_FILE=./xinmu-1.0.5.apk
+APK_SHA256="$(shasum -a 256 "$APK_FILE" | awk '{print $1}')"
+
+curl --fail-with-body --request POST "$BASE_URL/api/v1/manager/releases/android" \
+  --header "Authorization: Bearer $MANAGER_ACCESS_TOKEN" \
+  --form "file=@$APK_FILE" \
+  --form "version=1.0.5" \
+  --form "versionCode=6" \
+  --form "sha256=$APK_SHA256" \
+  --form "packageId=12345" \
+  --form $'notes=修复已知问题\n优化心率测量体验'
+```
+
+### 12.4 官网前端对接公开元数据与下载
+
+官网页面与 Android 安装包均由同源静态站点直接托管，前端无需携带 Token，也不经 `/api/v1/` 或 CORS：
+
+| 静态路径 | 响应缓存头 | 用途与对接约定 |
+|---|---|---|
+| `/`、`/index.html` | `Cache-Control: no-cache` | 官网入口；原子切换后即时生效 |
+| `/releases/android/latest.json` | `Cache-Control: no-cache` | 当前最新 Android 公开元数据；不含 `publishedBy`、`releaseId` 等内部管理字段 |
+| `/releases/android/xinmu-<version>.apk` | `Cache-Control: public, max-age=31536000, immutable` | 不可变历史／当前安装包，版本号唯一永不覆写 |
+
+`/releases/android/latest.json` 示例：
+
+```json
+{
+  "version": "1.0.5",
+  "versionCode": 6,
+  "sizeBytes": 54321098,
+  "sha256": "f5fb9b15362ee3c9a0dc98c38dbe6a01371db88bd8283f9bf57123e6f273c77d",
+  "packageId": 12345,
+  "apkUrl": "/releases/android/xinmu-1.0.5.apk",
+  "releasedAt": "2026-12-01 19:40:52",
+  "notes": [
+    "修复已知问题",
+    "优化心率测量体验"
+  ]
+}
+```
+
+**前端对接建议**：
+
+- 使用同源相对路径 `fetch('/releases/android/latest.json')` 读取最新版本信息，并直接将 `apkUrl`（相对路径）作为下载链接，不要硬编码域名或协议，以保证测试期 HTTP/IP 与生产期 HTTPS/域名零代码切换。
+- `releasedAt` 为北京时间 `YYYY-MM-DD HH:mm:ss`，沿用第 2.4 节展示与解析约定。
+- 若站点尚未发布过 Android 版本，`/releases/android/latest.json` 会返回 HTTP 404；官网前端应优雅降级为「敬请期待」或隐藏下载按钮，避免页面报错。
+- 校验下载完整性或与 Pushy 原生基准对账时，以 `version`、`versionCode`、`packageId` 与 `sha256` 四项为准。
 
