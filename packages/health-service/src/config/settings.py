@@ -52,12 +52,28 @@ def _configured_directory(name: str, default: str) -> Path:
     return directory
 
 
+def _optional_configured_directory(name: str) -> Path | None:
+    """解析可选本地目录配置；未设置或为空时返回 None，不在启动时创建目录。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    configured = Path(value)
+    return configured if configured.is_absolute() else PROJECT_ROOT / configured
+
+
 LOG_DIR = _configured_directory("LOG_DIR", "logs")
 TASK_DATA_ROOT = _configured_directory("TASK_DATA_ROOT", "var/tasks")
 MODEL_ARTIFACT_ROOT = _configured_directory("MODEL_ARTIFACT_ROOT", "var/model-artifacts")
 AVATAR_ROOT = _configured_directory("AVATAR_ROOT", "var/avatars")
 AVATAR_MAX_UPLOAD_BYTES = _positive_integer_env("AVATAR_MAX_UPLOAD_BYTES", 5_242_880)
 AVATAR_MAX_PIXELS = _positive_integer_env("AVATAR_MAX_PIXELS", 16_000_000)
+WEBSITE_DEPLOY_ROOT = _optional_configured_directory("WEBSITE_DEPLOY_ROOT")
+ANDROID_RELEASE_ROOT = _optional_configured_directory("ANDROID_RELEASE_ROOT")
+WEBSITE_ZIP_MAX_BYTES = _positive_integer_env("WEBSITE_ZIP_MAX_BYTES", 20_971_520)
+ANDROID_APK_MAX_BYTES = _positive_integer_env("ANDROID_APK_MAX_BYTES", 209_715_200)
 ACCOUNT_CHANGE_ATTEMPT_LIMIT = _positive_integer_env("ACCOUNT_CHANGE_ATTEMPT_LIMIT", 5)
 ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS = _positive_integer_env(
     "ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS", 300

@@ -10,9 +10,11 @@ from .catalog import (
 )
 from .feedbacks import Feedback
 from .profiles import Profile
+from .releases import AndroidRelease, WebsiteDeployment
 from .tasks import Task, TaskInputFile, TaskMetric
 
 __all__ = [
+    "AndroidRelease",
     "Channel",
     "ChannelModelSelection",
     "Feedback",
@@ -26,4 +28,5 @@ __all__ = [
     "TaskInputFile",
     "TaskMetric",
     "User",
+    "WebsiteDeployment",
 ]

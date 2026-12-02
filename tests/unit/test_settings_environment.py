@@ -41,6 +41,10 @@ print(json.dumps({
     "avatar_root": str(settings.AVATAR_ROOT),
     "avatar_max_upload_bytes": settings.AVATAR_MAX_UPLOAD_BYTES,
     "avatar_max_pixels": settings.AVATAR_MAX_PIXELS,
+    "website_deploy_root": None if settings.WEBSITE_DEPLOY_ROOT is None else str(settings.WEBSITE_DEPLOY_ROOT),
+    "android_release_root": None if settings.ANDROID_RELEASE_ROOT is None else str(settings.ANDROID_RELEASE_ROOT),
+    "website_zip_max_bytes": settings.WEBSITE_ZIP_MAX_BYTES,
+    "android_apk_max_bytes": settings.ANDROID_APK_MAX_BYTES,
     "account_change_attempt_limit": settings.ACCOUNT_CHANGE_ATTEMPT_LIMIT,
     "account_change_attempt_window_seconds": settings.ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS,
     "max_upload_bytes": settings.MAX_UPLOAD_BYTES,
@@ -96,6 +100,10 @@ def _run_settings(
             "AVATAR_ROOT",
             "AVATAR_MAX_UPLOAD_BYTES",
             "AVATAR_MAX_PIXELS",
+            "WEBSITE_DEPLOY_ROOT",
+            "ANDROID_RELEASE_ROOT",
+            "WEBSITE_ZIP_MAX_BYTES",
+            "ANDROID_APK_MAX_BYTES",
             "ACCOUNT_CHANGE_ATTEMPT_LIMIT",
             "ACCOUNT_CHANGE_ATTEMPT_WINDOW_SECONDS",
             "MAX_UPLOAD_BYTES",
@@ -521,3 +529,65 @@ def test_avatar_root_and_account_limits_resolve_from_project(tmp_path):
     rejected = _run_settings(root, root, {"AVATAR_ROOT": ""})
     assert rejected.returncode != 0
     assert "AVATAR_ROOT must not be empty" in rejected.stderr
+
+
+def test_release_roots_are_optional_and_resolve_relative_to_project(tmp_path: Path):
+    """未配置发布目录时允许启动且不创建目录；配置相对路径时按仓库根目录解析。"""
+    root = _isolated_project(tmp_path)
+    defaults = _settings_output(_run_settings(root, root, _REQUIRED_SETTINGS))
+    assert defaults["website_deploy_root"] is None
+    assert defaults["android_release_root"] is None
+    assert defaults["website_zip_max_bytes"] == 20_971_520
+    assert defaults["android_apk_max_bytes"] == 209_715_200
+
+    blank = _settings_output(
+        _run_settings(
+            root,
+            root,
+            {**_REQUIRED_SETTINGS, "WEBSITE_DEPLOY_ROOT": "  ", "ANDROID_RELEASE_ROOT": ""},
+        )
+    )
+    assert blank["website_deploy_root"] is None
+    assert blank["android_release_root"] is None
+
+    (root / ".env").write_text(
+        _dotenv_content(
+            {
+                **_REQUIRED_SETTINGS,
+                "WEBSITE_DEPLOY_ROOT": "var/website",
+                "ANDROID_RELEASE_ROOT": "var/releases/android",
+            }
+        ),
+        encoding="utf-8",
+    )
+    configured = _settings_output(_run_settings(root, tmp_path))
+    assert configured["website_deploy_root"] == str(root / "var/website")
+    assert configured["android_release_root"] == str(root / "var/releases/android")
+    assert not (root / "var/website").exists()
+    assert not (root / "var/releases/android").exists()
+
+    absolute_website = tmp_path / "abs-website"
+    absolute_android = tmp_path / "abs-android"
+    overridden = _settings_output(
+        _run_settings(
+            root,
+            tmp_path,
+            {
+                "WEBSITE_DEPLOY_ROOT": str(absolute_website),
+                "ANDROID_RELEASE_ROOT": str(absolute_android),
+            },
+        )
+    )
+    assert overridden["website_deploy_root"] == str(absolute_website)
+    assert overridden["android_release_root"] == str(absolute_android)
+
+
+@pytest.mark.parametrize("name", ["WEBSITE_ZIP_MAX_BYTES", "ANDROID_APK_MAX_BYTES"])
+@pytest.mark.parametrize("value", ["", "0", "-1", "1.5", "invalid"])
+def test_release_upload_limits_reject_invalid_values(tmp_path: Path, name: str, value: str):
+    """发布上传字节上限非法时在启动阶段明确失败。"""
+    root = _isolated_project(tmp_path)
+    (root / ".env").write_text(_dotenv_content({**_REQUIRED_SETTINGS, name: "1024"}), encoding="utf-8")
+    result = _run_settings(root, root, {name: value})
+    assert result.returncode != 0
+    assert f"{name} must be a positive integer" in result.stderr
